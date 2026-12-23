@@ -1,7 +1,7 @@
 {
   "name": "embodied-x00-dpi",
   "private": true,
-  "version": "3.1.1",
+  "version": "3.2.1",
   "type": "module",
   "scripts": {
     "dev": "vite",

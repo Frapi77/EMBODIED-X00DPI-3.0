@@ -5,9 +5,15 @@ import { toJpeg } from 'html-to-image'
 
 type Page = 'cover' | 'intro' | 'name' | 'setup' | 'moving' | 'calibration' | 'score' | 'performance' | 'results' | 'end'
 
-const APP_VERSION = '3.1.1'
+const APP_VERSION = '3.2.1'
 const PROJECT_TITLE = 'EMBODIED X00DPI 3.0'
 const RECIPIENT_EMAIL = 'mail.francescopi@gmail.com'
+
+// Address of the Google Apps Script that emails the files. While empty, only sharing is offered.
+const SEND_URL: string = ''
+const DEFAULT_SENSITIVITY = 2
+// Calibration is done at ordinary pace: steps follow each other faster than during the walk.
+const CALIBRATION_REFRACTORY_MS = 450
 
 // 70 A4 copies per minute, fed short side first: 70 x 210 mm = 245 mm/s = 882 m/h.
 const SCANNER_SPEED_M_PER_HOUR = 882
@@ -25,6 +31,7 @@ const COUNTDOWN_FROM = 3
 // Voice recordings, one per screen, in public/audio.
 const VOICE_CLIPS = {
   welcome: '1-welcome.mp3',
+  name: '1b-nickname.mp3',
   step: '2-step.mp3',
   sensors: '3-sensors.mp3',
   fewSteps: '4-few-steps.mp3',
@@ -131,7 +138,7 @@ const state: AppState = {
   countdown: null,
   sessionRunning: false,
 
-  sensitivity: 6,
+  sensitivity: DEFAULT_SENSITIVITY,
   peakThreshold: 0.98,
   refractoryMs: 783,
   motionSource: 'none',
@@ -191,9 +198,10 @@ let filesSaved = false
 function getClipForScreen(): string {
   switch (state.page) {
     case 'cover':
-    case 'name':
     case 'end':
       return ''
+    case 'name':
+      return VOICE_CLIPS.name
     case 'intro':
       return VOICE_CLIPS.welcome
     case 'setup':
@@ -503,7 +511,7 @@ function resetAllState() {
   state.calibrationRunning = false
   state.sessionRunning = false
 
-  applySensitivity(6)
+  applySensitivity(DEFAULT_SENSITIVITY)
 
   resetCalibrationData()
   resetSessionData()
@@ -653,7 +661,10 @@ function handleMotionEvent(event: DeviceMotionEvent) {
   state.motionSignal = smoothedSignal
 
   const now = Date.now()
-  const enoughTimePassed = now - lastDetectedStepTime > state.refractoryMs
+  const refractoryMs = state.sessionRunning
+    ? state.refractoryMs
+    : Math.min(state.refractoryMs, CALIBRATION_REFRACTORY_MS)
+  const enoughTimePassed = now - lastDetectedStepTime > refractoryMs
   const crossedUp = previousSignal <= state.peakThreshold && state.motionSignal > state.peakThreshold
 
   if (state.calibrationRunning && crossedUp && enoughTimePassed) {
@@ -1266,8 +1277,8 @@ async function prepareFiles() {
   document.querySelectorAll<HTMLButtonElement>('[data-needs-files]').forEach((button) => {
     button.disabled = false
   })
-  const share = document.querySelector<HTMLButtonElement>('#share-button')
-  if (share) share.textContent = 'Share files'
+  const main = document.querySelector<HTMLButtonElement>('#send-button, #share-button')
+  if (main) main.textContent = main.id === 'send-button' ? 'Send to Francesco' : 'Share files'
 }
 
 // Some browsers refuse to share .gpx files: the same track then travels as a .txt file.
@@ -1316,6 +1327,40 @@ async function sharePreparedFiles() {
   alert('This browser cannot attach files by itself. They will be downloaded, then an email will open: please attach them.')
   await downloadPreparedFiles()
   openEmail()
+}
+
+function fileToBase64(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(',')[1])
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+}
+
+async function sendPreparedFiles(button: HTMLButtonElement) {
+  button.disabled = true
+  button.textContent = 'Sending…'
+  try {
+    const files = await Promise.all(
+      preparedFiles.map(async (file) => ({ name: file.name, data: await fileToBase64(file) })),
+    )
+    // Sent as plain text, so that the browser needs no preliminary permission request.
+    const response = await fetch(SEND_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ nickname: state.nickname.trim(), files }),
+    })
+    const result = await response.json()
+    if (!result.ok) throw new Error(result.reason)
+    filesSaved = true
+    button.textContent = 'Sent. Thank you'
+  } catch (error) {
+    console.error(error)
+    button.disabled = false
+    button.textContent = 'Try again'
+    alert('The files could not be sent. Check your connection and try again, or use Share.')
+  }
 }
 
 function finishAndDelete() {
@@ -1568,8 +1613,8 @@ function renderNamePage() {
       ${renderTopbar('Your name', 'back-to-intro')}
 
       <div class="content">
-        <h1>How shall we call you?</h1>
-        <p>Choose a nickname, or stay anonymous. It will appear in the files of your walk.</p>
+        <h1>How shall I call you?</h1>
+        <p>You can choose a nickname or, if you prefer, you can stay anonymous.</p>
         <label class="field">
           <span>Nickname</span>
           <input id="nickname-input" type="text" maxlength="30" autocomplete="off" autocapitalize="words" value="${escapeHtml(state.nickname)}" />
@@ -1807,13 +1852,18 @@ function renderResultsPage() {
             : '<div class="fill-map empty-map">No GPS trace for this walk</div>'
         }
 
-        <p class="centered muted-text">Share by Mail and paste: <button id="copy-email" class="link-button" type="button">${RECIPIENT_EMAIL}</button></p>
+        ${SEND_URL ? '' : `<p class="centered muted-text">Share by Mail and paste: <button id="copy-email" class="link-button" type="button">${RECIPIENT_EMAIL}</button></p>`}
       </div>
 
       <footer class="footer-actions stacked-actions">
-        <button id="share-button" class="primary-button" data-needs-files type="button" disabled>Preparing files…</button>
+        ${
+          SEND_URL
+            ? '<button id="send-button" class="primary-button" data-needs-files type="button" disabled>Preparing files…</button>'
+            : '<button id="share-button" class="primary-button" data-needs-files type="button" disabled>Preparing files…</button>'
+        }
         <div class="button-row three-buttons">
-          <button id="download-button" class="secondary-button" data-needs-files type="button" disabled>Download</button>
+          ${SEND_URL ? '<button id="share-button" class="secondary-button" data-needs-files type="button" disabled>Share</button>' : ''}
+          <button id="download-button" class="secondary-button" data-needs-files type="button" disabled>${SEND_URL ? 'Save' : 'Download'}</button>
           <button id="finish-button" class="secondary-button" type="button">Delete</button>
           <button id="close-button" class="secondary-button" type="button">Close</button>
         </div>
@@ -2006,6 +2056,7 @@ function bindEvents() {
 
   // Traces
   onClick('#share-button', () => void sharePreparedFiles())
+  onClick('#send-button', (button) => void sendPreparedFiles(button))
   onClick('#download-button', () => void downloadPreparedFiles())
   onClick('#finish-button', () => finishAndDelete())
   onClick('#close-button', () => goTo('end'))
