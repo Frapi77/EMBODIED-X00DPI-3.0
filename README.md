@@ -1,4 +1,4 @@
-# EMBODIED XX0 3.0
+# EMBODIED X00DPI 3.0
 
 Web app that guides a performative walk at 882 metres per hour.
 

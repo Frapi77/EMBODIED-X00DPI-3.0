@@ -738,6 +738,14 @@ button:disabled {
 }
 
 @media (max-width: 340px) {
+  .content h1 {
+    font-size: 1.3rem;
+  }
+
+  .fill-map {
+    min-height: 70px;
+  }
+
   .score-text p {
     font-size: 0.92rem;
   }

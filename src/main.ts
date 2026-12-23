@@ -5,8 +5,8 @@ import { toJpeg } from 'html-to-image'
 
 type Page = 'cover' | 'intro' | 'setup' | 'calibration' | 'score' | 'performance' | 'results'
 
-const APP_VERSION = '3.0.0'
-const PROJECT_TITLE = 'EMBODIED XX0 3.0'
+const APP_VERSION = '3.0.1'
+const PROJECT_TITLE = 'EMBODIED X00DPI 3.0'
 const RECIPIENT_EMAIL = 'mail.francescopi@gmail.com'
 
 // 70 A4 copies per minute, fed short side first: 70 x 210 mm = 245 mm/s = 882 m/h.
@@ -29,8 +29,9 @@ const VOICE_CLIPS = {
   sensors: '3-sensors.mp3',
   fewSteps: '4-few-steps.mp3',
   score: '5-score.mp3',
+  traces: '6-thank-you.mp3',
 }
-const DRAFT_KEY = 'embodied-xx0-3-draft'
+const DRAFT_KEY = 'embodied-x00dpi-3-draft'
 const DRAFT_SAVE_EVERY_MS = 5000
 
 type RelativeTimeMs = number | ''
@@ -191,9 +192,10 @@ function getClipForScreen(): string {
     case 'score':
       return VOICE_CLIPS.score
     case 'performance':
-    case 'results':
       // Silent: during the walk nothing may cover the beep.
       return ''
+    case 'results':
+      return VOICE_CLIPS.traces
   }
 }
 
@@ -1047,7 +1049,7 @@ function buildCsvString() {
 
 function buildCsvFile() {
   const csv = buildCsvString()
-  return new File([csv], `embodied-xx0-3.0-session-${safeIsoFilenamePart()}.csv`, {
+  return new File([csv], `embodied-x00dpi-3.0-session-${safeIsoFilenamePart()}.csv`, {
     type: 'text/csv;charset=utf-8;',
   })
 }
@@ -1080,7 +1082,7 @@ function buildGpxString() {
 
 function buildGpxFile() {
   const gpx = buildGpxString()
-  return new File([gpx], `embodied-xx0-3.0-track-${safeIsoFilenamePart()}.gpx`, {
+  return new File([gpx], `embodied-x00dpi-3.0-track-${safeIsoFilenamePart()}.gpx`, {
     type: 'application/gpx+xml',
   })
 }
@@ -1179,7 +1181,7 @@ async function svgToJpegFile(svg: string, filename: string) {
 }
 
 async function buildMapJpegFile() {
-  const filename = `embodied-xx0-3.0-map-${safeIsoFilenamePart()}.jpg`
+  const filename = `embodied-x00dpi-3.0-map-${safeIsoFilenamePart()}.jpg`
   const mapElement = document.querySelector<HTMLElement>('#results-map')
 
   if (mapElement && gpsTrack.length > 0) {
@@ -1253,12 +1255,21 @@ async function downloadPreparedFiles() {
   filesSaved = true
 }
 
+function openEmail() {
+  const subject = encodeURIComponent(`${PROJECT_TITLE} / traces of a walk`)
+  const body = encodeURIComponent('Please attach the files just downloaded:\n\n' + preparedFiles.map((file) => file.name).join('\n'))
+  window.location.href = `mailto:${RECIPIENT_EMAIL}?subject=${subject}&body=${body}`
+}
+
 async function sharePreparedFiles() {
   const files = getShareableFiles()
 
+  // The share sheet cannot be given a recipient, so the address is copied, ready to be pasted.
+  navigator.clipboard?.writeText(RECIPIENT_EMAIL).catch(() => undefined)
+
   if (files) {
     try {
-      await navigator.share({ title: PROJECT_TITLE, text: `${PROJECT_TITLE} / ${RECIPIENT_EMAIL}`, files })
+      await navigator.share({ title: PROJECT_TITLE, text: `${PROJECT_TITLE}. Send to: ${RECIPIENT_EMAIL}`, files })
       filesSaved = true
       return
     } catch (error) {
@@ -1267,8 +1278,9 @@ async function sharePreparedFiles() {
     }
   }
 
-  alert('This browser cannot share files. They will be downloaded, so you can attach them to an email.')
+  alert('This browser cannot attach files by itself. They will be downloaded, then an email will open: please attach them.')
   await downloadPreparedFiles()
+  openEmail()
 }
 
 function finishAndDelete() {
@@ -1627,8 +1639,8 @@ function renderResultsPage() {
       ${renderTopbar('5 / Traces')}
 
       <div class="content">
-        <h1>Thank you for walking.</h1>
-        <p>These are the traces our walk has left. Share them, keep them, or let them go.</p>
+        <h1>Thank you for your performance.</h1>
+        <p>These are the traces your walk has left. Share them, keep them, or let them go.</p>
 
         <div class="trace-stats">
           <div><strong>${state.elapsedTime}</strong><span>duration</span></div>
@@ -1642,7 +1654,7 @@ function renderResultsPage() {
             : '<div class="fill-map empty-map">No GPS trace for this walk</div>'
         }
 
-        <p class="centered muted-text">Send to <button id="copy-email" class="link-button" type="button">${RECIPIENT_EMAIL}</button></p>
+        <p class="centered muted-text">Share by Mail and paste: <button id="copy-email" class="link-button" type="button">${RECIPIENT_EMAIL}</button></p>
       </div>
 
       <footer class="footer-actions stacked-actions">
