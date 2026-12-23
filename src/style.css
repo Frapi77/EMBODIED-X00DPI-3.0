@@ -498,6 +498,81 @@ button:disabled {
   gap: 10px;
 }
 
+#copy-email {
+  padding: 4px 2px;
+  margin: 0;
+}
+
+.content .big-rule {
+  font-size: 1.45rem;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.setup-content h1 {
+  font-size: 1.4rem;
+}
+
+.height-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  line-height: 1.35;
+}
+
+.height-row .big-field input {
+  font-size: 2.5rem;
+}
+
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  line-height: 1.35;
+}
+
+.choice input {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  accent-color: var(--accent);
+}
+
+.moving-content {
+  gap: 16px;
+}
+
+.content .movement-preview {
+  font-size: 1.25rem;
+}
+
+.field-pair {
+  align-items: end;
+  display: grid;
+  grid-template-columns: 3fr 2fr;
+  gap: 10px;
+}
+
+.moving-content [hidden] {
+  display: none;
+}
+
+.content .movement-preview {
+  font-weight: 700;
+}
+
+.three-buttons {
+  gap: 8px;
+}
+
+.three-buttons .secondary-button {
+  padding-left: 4px;
+  padding-right: 4px;
+  font-size: 0.95rem;
+}
+
 .centered {
   text-align: center;
 }
@@ -623,7 +698,7 @@ button:disabled {
   text-align: center;
 }
 
-.cover-content p {
+.cover-content p:not(.muted-text) {
   max-width: 24ch;
   font-size: 1.35rem;
 }
@@ -698,7 +773,41 @@ button:disabled {
   background: rgba(31, 27, 22, 0.45);
 }
 
-@media (max-height: 600px) {
+@media (max-height: 700px) {
+  .setup-content {
+    gap: 7px;
+  }
+
+  .setup-content h1 {
+    margin-top: 0;
+    font-size: 1.25rem;
+  }
+
+  .height-row .big-field input {
+    font-size: 2.1rem;
+  }
+
+  .content .big-rule {
+    font-size: 1.25rem;
+  }
+
+  .content {
+    padding-bottom: 6px;
+  }
+
+  .content p {
+    font-size: 0.95rem;
+  }
+
+  .round-button {
+    width: 44px;
+    height: 44px;
+  }
+
+  .content > .link-button {
+    padding: 4px 2px;
+  }
+
   .screen,
   .content {
     gap: 10px;
@@ -738,6 +847,15 @@ button:disabled {
 }
 
 @media (max-width: 340px) {
+  .setup-content p,
+  .setup-content .height-row {
+    font-size: 0.85rem;
+  }
+
+  .content .big-rule {
+    font-size: 1.1rem;
+  }
+
   .content h1 {
     font-size: 1.3rem;
   }
@@ -748,5 +866,20 @@ button:disabled {
 
   .score-text p {
     font-size: 0.92rem;
+  }
+}
+
+@media (max-height: 600px) {
+  .setup-content {
+    gap: 4px;
+    padding-bottom: 0;
+  }
+
+  .setup-content p {
+    line-height: 1.3;
+  }
+
+  .setup-content > .link-button {
+    padding: 2px;
   }
 }

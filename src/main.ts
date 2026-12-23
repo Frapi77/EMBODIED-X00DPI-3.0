@@ -3,9 +3,9 @@ import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { toJpeg } from 'html-to-image'
 
-type Page = 'cover' | 'intro' | 'setup' | 'calibration' | 'score' | 'performance' | 'results'
+type Page = 'cover' | 'intro' | 'name' | 'setup' | 'moving' | 'calibration' | 'score' | 'performance' | 'results' | 'end'
 
-const APP_VERSION = '3.0.1'
+const APP_VERSION = '3.1.1'
 const PROJECT_TITLE = 'EMBODIED X00DPI 3.0'
 const RECIPIENT_EMAIL = 'mail.francescopi@gmail.com'
 
@@ -70,12 +70,18 @@ type ShareNavigator = Navigator & {
   canShare?: (data?: { files?: File[] }) => boolean
 }
 
+// 'walk' takes its unit from height, 'heel-to-toe' from the foot, 'other' from what the walker measures.
+type MovementMode = 'walk' | 'heel-to-toe' | 'other'
+
 type AppState = {
   page: Page
   consentAccepted: boolean
+  nickname: string
   heightCm: string
   stepLengthCm: string
-  stepLengthSource: 'height' | 'adjusted'
+  movementMode: MovementMode
+  otherUnitCm: string
+  stepLengthSource: 'height' | 'foot' | 'measured' | 'adjusted'
   footLengthCm: string
   alternativeMovementParameters: string
   calculatedIntervalSec: number | null
@@ -107,8 +113,11 @@ type AppState = {
 const state: AppState = {
   page: 'cover',
   consentAccepted: false,
+  nickname: '',
   heightCm: '',
   stepLengthCm: '',
+  movementMode: 'walk',
+  otherUnitCm: '',
   stepLengthSource: 'height',
   footLengthCm: '',
   alternativeMovementParameters: '',
@@ -182,10 +191,14 @@ let filesSaved = false
 function getClipForScreen(): string {
   switch (state.page) {
     case 'cover':
+    case 'name':
+    case 'end':
       return ''
     case 'intro':
       return VOICE_CLIPS.welcome
     case 'setup':
+    case 'moving':
+      // Same clip: opening the options does not interrupt the voice.
       return VOICE_CLIPS.step
     case 'calibration':
       return state.motionEnabled ? VOICE_CLIPS.fewSteps : VOICE_CLIPS.sensors
@@ -232,6 +245,23 @@ function escapeHtml(value: string) {
 function csvEscape(value: string | number | boolean | null | undefined) {
   const text = String(value ?? '')
   return `"${text.replaceAll('"', '""')}"`
+}
+
+function getWalkerName() {
+  return state.nickname.trim() || 'anonymous'
+}
+
+function getFilePrefix() {
+  const name = getWalkerName()
+    .normalize('NFD')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return `embodied-x00dpi-3-${name || 'walker'}`
+}
+
+function getEmailSubject() {
+  return `Scannerspeed walk of ${getWalkerName()}`
 }
 
 function safeIsoFilenamePart() {
@@ -456,8 +486,11 @@ function resetAllState() {
 
   state.page = 'cover'
   state.consentAccepted = false
+  state.nickname = ''
   state.heightCm = ''
   state.stepLengthCm = ''
+  state.movementMode = 'walk'
+  state.otherUnitCm = ''
   state.stepLengthSource = 'height'
   state.footLengthCm = ''
   state.alternativeMovementParameters = ''
@@ -955,8 +988,10 @@ function buildCsvRows() {
   rows.push(['summary', 'appVersion', APP_VERSION])
   rows.push(['summary', 'exportedAtIso', new Date().toISOString()])
   rows.push(['summary', 'consentAccepted', String(state.consentAccepted)])
+  rows.push(['summary', 'nickname', getWalkerName()])
   rows.push(['summary', 'heightCm', state.heightCm])
   rows.push(['summary', 'stepLengthCm', state.stepLengthCm])
+  rows.push(['summary', 'movementMode', state.movementMode])
   rows.push(['summary', 'stepLengthSource', state.stepLengthSource])
   rows.push(['summary', 'footLengthCm', state.footLengthCm])
   rows.push(['summary', 'alternativeMovementParameters', state.alternativeMovementParameters])
@@ -1049,7 +1084,7 @@ function buildCsvString() {
 
 function buildCsvFile() {
   const csv = buildCsvString()
-  return new File([csv], `embodied-x00dpi-3.0-session-${safeIsoFilenamePart()}.csv`, {
+  return new File([csv], `${getFilePrefix()}-session-${safeIsoFilenamePart()}.csv`, {
     type: 'text/csv;charset=utf-8;',
   })
 }
@@ -1082,7 +1117,7 @@ function buildGpxString() {
 
 function buildGpxFile() {
   const gpx = buildGpxString()
-  return new File([gpx], `embodied-x00dpi-3.0-track-${safeIsoFilenamePart()}.gpx`, {
+  return new File([gpx], `${getFilePrefix()}-track-${safeIsoFilenamePart()}.gpx`, {
     type: 'application/gpx+xml',
   })
 }
@@ -1181,7 +1216,7 @@ async function svgToJpegFile(svg: string, filename: string) {
 }
 
 async function buildMapJpegFile() {
-  const filename = `embodied-x00dpi-3.0-map-${safeIsoFilenamePart()}.jpg`
+  const filename = `${getFilePrefix()}-map-${safeIsoFilenamePart()}.jpg`
   const mapElement = document.querySelector<HTMLElement>('#results-map')
 
   if (mapElement && gpsTrack.length > 0) {
@@ -1256,7 +1291,7 @@ async function downloadPreparedFiles() {
 }
 
 function openEmail() {
-  const subject = encodeURIComponent(`${PROJECT_TITLE} / traces of a walk`)
+  const subject = encodeURIComponent(getEmailSubject())
   const body = encodeURIComponent('Please attach the files just downloaded:\n\n' + preparedFiles.map((file) => file.name).join('\n'))
   window.location.href = `mailto:${RECIPIENT_EMAIL}?subject=${subject}&body=${body}`
 }
@@ -1269,7 +1304,7 @@ async function sharePreparedFiles() {
 
   if (files) {
     try {
-      await navigator.share({ title: PROJECT_TITLE, text: `${PROJECT_TITLE}. Send to: ${RECIPIENT_EMAIL}`, files })
+      await navigator.share({ title: getEmailSubject(), text: `${getEmailSubject()}\nSend to: ${RECIPIENT_EMAIL}`, files })
       filesSaved = true
       return
     } catch (error) {
@@ -1373,7 +1408,68 @@ function initOrUpdateResultsMap() {
   resultsMap.invalidateSize()
 }
 
-function setStepLength(stepCm: number, source: 'height' | 'adjusted') {
+type MovementDraft = { mode: MovementMode; footCm: string; name: string; unitCm: string }
+
+function getHeightStep() {
+  const height = Number(state.heightCm)
+  return height >= MIN_HEIGHT_CM && height <= MAX_HEIGHT_CM ? Math.round(height * STEP_TO_HEIGHT_RATIO) : null
+}
+
+function getUnitCm(draft: MovementDraft) {
+  if (draft.mode === 'walk') return getHeightStep()
+  const value = Number(draft.mode === 'heel-to-toe' ? draft.footCm : draft.unitCm)
+  const [min, max] = draft.mode === 'heel-to-toe' ? [15, 40] : [5, 300]
+  return value >= min && value <= max ? value : null
+}
+
+function readMovementDraft(): MovementDraft {
+  const value = (selector: string) => document.querySelector<HTMLInputElement>(selector)?.value ?? ''
+  return {
+    mode: value('input[name="movement"]:checked') as MovementMode,
+    footCm: value('#foot-length-input'),
+    name: value('#alternative-input'),
+    unitCm: value('#other-unit-input'),
+  }
+}
+
+function updateMovingPage() {
+  const draft = readMovementDraft()
+  document.querySelectorAll<HTMLElement>('[data-mode-fields]').forEach((element) => {
+    element.hidden = element.dataset.modeFields !== draft.mode
+  })
+  const unit = getUnitCm(draft)
+  const preview = document.querySelector<HTMLElement>('#movement-preview')
+  if (preview) {
+    preview.textContent =
+      unit !== null
+        ? `One beep every ${(unit / 100 / SCANNER_SPEED_M_PER_SECOND).toFixed(2)} s`
+        : draft.mode === 'walk'
+          ? 'Your height will set the rhythm.'
+          : 'Write the length to find your rhythm.'
+  }
+  const apply = document.querySelector<HTMLButtonElement>('#apply-movement')
+  if (apply) apply.disabled = unit === null && draft.mode !== 'walk'
+}
+
+function applyMovement() {
+  const draft = readMovementDraft()
+  const unit = getUnitCm(draft)
+  state.movementMode = draft.mode
+  state.footLengthCm = draft.mode === 'heel-to-toe' ? draft.footCm : ''
+  state.alternativeMovementParameters = draft.mode === 'other' ? draft.name.trim() : ''
+  state.otherUnitCm = draft.mode === 'other' ? draft.unitCm : ''
+  if (unit === null) clearStepLength()
+  else setStepLength(unit, draft.mode === 'walk' ? 'height' : draft.mode === 'heel-to-toe' ? 'foot' : 'measured')
+  goTo('setup')
+}
+
+function getMovementLabel() {
+  if (state.movementMode === 'heel-to-toe') return 'Heel to toe'
+  if (state.movementMode === 'other') return state.alternativeMovementParameters || 'Your own way'
+  return 'Your step'
+}
+
+function setStepLength(stepCm: number, source: AppState['stepLengthSource']) {
   state.stepLengthCm = String(stepCm)
   state.stepLengthSource = source
   state.calculatedIntervalSec = stepCm / 100 / SCANNER_SPEED_M_PER_SECOND
@@ -1433,15 +1529,16 @@ function renderIntroPage() {
           </div>
         </section>`
     : `
-        <p>We are about to join the pace of a scanning machine: ${SCANNER_SPEED_M_PER_HOUR} metres per hour, much slower than your usual walk.</p>
-        <p>This score will guide you, step by step, to tune your body to its rhythm. Take your time.</p>`
+        <p>You are about to join the pace of a scanning machine: ${SCANNER_SPEED_M_PER_HOUR} metres per hour, much slower than your usual walk.</p>
+        <p>This score will guide you, step by step, to attune your body to this rhythm. Take your time.</p>
+        <p>Read the data information, and if you agree, tick the box. Then we can start.</p>`
 
   return `
     <section class="screen">
       ${renderTopbar(PROJECT_TITLE)}
 
       <div class="content">
-        <h1>Welcome.</h1>
+        <h1>Welcome!</h1>
         ${recovery}
       </div>
 
@@ -1455,8 +1552,8 @@ function renderIntroPage() {
 
       <dialog id="consent-dialog" class="sheet">
         <h2>Data processing consent</h2>
-        <p>During the walk, this interface may collect step timing data, motion sensor data, and GPS location data. Your height is used to estimate your step and is included in the session file.</p>
-        <p>A copy of the walk is kept on this device only, until you delete it.</p>
+        <p>During the walk, this interface may collect step timing data, motion sensor data, and GPS location data. Your height is used to estimate your step and is included in the session file. A nickname is optional: you can stay anonymous.</p>
+        <p>A copy of the walk is kept on this device only, until you delete it or start a new walk.</p>
         <p>If you choose to submit the session data at the end, these data may be stored, processed, and used for artistic research, documentation, and dissemination purposes.</p>
         <p>Data are collected by Francesco Pizzocchero. To have yours deleted, write to ${RECIPIENT_EMAIL}.</p>
         <button class="primary-button" data-close-dialog type="button">Close</button>
@@ -1465,31 +1562,60 @@ function renderIntroPage() {
   `
 }
 
+function renderNamePage() {
+  return `
+    <section class="screen">
+      ${renderTopbar('Your name', 'back-to-intro')}
+
+      <div class="content">
+        <h1>How shall we call you?</h1>
+        <p>Choose a nickname, or stay anonymous. It will appear in the files of your walk.</p>
+        <label class="field">
+          <span>Nickname</span>
+          <input id="nickname-input" type="text" maxlength="30" autocomplete="off" autocapitalize="words" value="${escapeHtml(state.nickname)}" />
+        </label>
+      </div>
+
+      <footer class="footer-actions stacked-actions">
+        <button id="nickname-button" class="primary-button" type="button" ${state.nickname.trim() ? '' : 'disabled'}>Continue</button>
+        <button id="anonymous-button" class="secondary-button" type="button">Stay anonymous</button>
+      </footer>
+    </section>
+  `
+}
+
 function renderSetupPage() {
   return `
     <section class="screen">
-      ${renderTopbar('1 / Your step', 'back-to-intro')}
+      ${renderTopbar('1 / Your step', 'back-to-name')}
 
-      <div class="content">
+      <div class="content setup-content">
         <h1>Let’s begin with your body.</h1>
-        <p>How tall are you? Your height suggests your step, and your step your rhythm.</p>
 
-        <label class="big-field">
-          <input id="height-input" type="number" inputmode="numeric" min="${MIN_HEIGHT_CM}" max="${MAX_HEIGHT_CM}" placeholder="170" aria-label="Height in centimeters" value="${escapeHtml(state.heightCm)}" />
-          <span>cm</span>
+        <label class="height-row">
+          <span>How tall are you?<br>Write it here.</span>
+          <span class="big-field">
+            <input id="height-input" type="number" inputmode="numeric" min="${MIN_HEIGHT_CM}" max="${MAX_HEIGHT_CM}" placeholder="170" aria-label="Height in centimeters" value="${escapeHtml(state.heightCm)}" />
+            <span>cm</span>
+          </span>
         </label>
+
+        <p>Your height suggests your step, and your step your rhythm. If it doesn’t feel like yours, make it longer, or shorter.</p>
 
         <section class="panel">
           <div class="stepper">
-            <button id="step-minus" class="round-button" data-needs-step type="button" aria-label="Shorter step">−</button>
+            <button id="step-minus" class="round-button" data-needs-step type="button" aria-label="Shorter">−</button>
             <div class="stepper-value">
-              <span class="metric-label">Your step, adjust it freely</span>
+              <span class="metric-label">${escapeHtml(getMovementLabel())}</span>
               <strong id="step-value">–</strong>
             </div>
-            <button id="step-plus" class="round-button" data-needs-step type="button" aria-label="Longer step">+</button>
+            <button id="step-plus" class="round-button" data-needs-step type="button" aria-label="Longer">+</button>
           </div>
-          <p class="centered">One beep every <strong id="interval-value">–</strong></p>
+          <p class="centered">Your rhythm: one beep every <strong id="interval-value">–</strong></p>
         </section>
+
+        <p class="big-rule">Every time you hear a beep, take one step.</p>
+        <p class="centered">This is how you keep the scanning pace.</p>
 
         <button id="open-options" class="link-button" type="button">Other ways of moving</button>
       </div>
@@ -1497,19 +1623,46 @@ function renderSetupPage() {
       <footer class="footer-actions">
         <button id="to-calibration-button" class="primary-button" data-needs-step type="button">Continue</button>
       </footer>
+    </section>
+  `
+}
 
-      <dialog id="options-dialog" class="sheet">
-        <h2>Other ways of moving</h2>
-        <label class="field">
-          <span>Alternative movement (optional)</span>
-          <input id="alternative-input" type="text" placeholder="Jumping, longer stride, jaguar pace..." value="${escapeHtml(state.alternativeMovementParameters)}" />
+function renderMovingPage() {
+  const checked = (mode: MovementMode) => (state.movementMode === mode ? 'checked' : '')
+  return `
+    <section class="screen">
+      ${renderTopbar('Moving', 'back-to-step')}
+
+      <div class="content moving-content">
+        <h1>How will you move?</h1>
+        <p>The speed stays the same. The length of your move changes the rhythm.</p>
+
+        <label class="choice"><input type="radio" name="movement" value="walk" ${checked('walk')} /> <span><strong>Walking</strong><br>One beep, one step</span></label>
+
+        <label class="choice"><input type="radio" name="movement" value="heel-to-toe" ${checked('heel-to-toe')} /> <span><strong>Heel to toe</strong><br>One beep, one foot</span></label>
+        <label class="field" data-mode-fields="heel-to-toe">
+          <span>Length of your shoe, in cm</span>
+          <input id="foot-length-input" type="number" inputmode="decimal" step="0.5" placeholder="28" value="${escapeHtml(state.footLengthCm)}" />
         </label>
-        <label class="field">
-          <span>Foot length in cm (optional)</span>
-          <input id="foot-length-input" type="number" inputmode="decimal" step="0.1" placeholder="28" value="${escapeHtml(state.footLengthCm)}" />
-        </label>
-        <button class="primary-button" data-close-dialog type="button">Done</button>
-      </dialog>
+
+        <label class="choice"><input type="radio" name="movement" value="other" ${checked('other')} /> <span><strong>Another way</strong><br>Crawling, jumping…</span></label>
+        <div class="field-pair" data-mode-fields="other">
+          <label class="field">
+            <span>What is it?</span>
+            <input id="alternative-input" type="text" maxlength="40" placeholder="Jaguar pace" value="${escapeHtml(state.alternativeMovementParameters)}" />
+          </label>
+          <label class="field">
+            <span>Length, cm</span>
+            <input id="other-unit-input" type="number" inputmode="decimal" step="1" placeholder="40" value="${escapeHtml(state.otherUnitCm)}" />
+          </label>
+        </div>
+
+        <p id="movement-preview" class="centered movement-preview"></p>
+      </div>
+
+      <footer class="footer-actions">
+        <button id="apply-movement" class="primary-button" type="button">Move this way</button>
+      </footer>
     </section>
   `
 }
@@ -1519,13 +1672,13 @@ function renderCalibrationPage() {
 
   const body = state.motionEnabled
     ? `
-        <p>Walk as you normally do. With each step, the number should grow.</p>
+        <p>Walk as you normally do. With each step, the number should grow. When it follows you, continue.</p>
         <div class="hero-number" data-metric="calibration-steps">${state.calibrationDetectedSteps}</div>
         <p class="centered muted-text">${gpsText}</p>
         <button id="open-advanced" class="link-button" type="button">Not counting well?</button>`
     : `
-        <p>Let’s see if your body and your phone can sense one another, and if our walk can leave a trace in space.</p>
-        <p>In a moment, your phone will ask for access to motion and location.</p>`
+        <p>Let’s see if your body and your phone can sense one another, and what trace our walk can leave in space.</p>
+        <p>Touch the button. Your phone will ask for access to motion and location.</p>`
 
   return `
     <section class="screen">
@@ -1568,11 +1721,11 @@ function renderScorePage() {
 
       <div class="content score-text">
         <h1>We are now ready to begin.</h1>
-        <p>Take a breath. After the countdown, let each beep call one step.</p>
+        <p>Take a deep breath. After the countdown, let each beep call one step.</p>
         <p>Once we have started, keep walking, whatever happens.</p>
         <p>Notice how your perceptions begin to shift, or how they don’t.</p>
         <p>When you have had enough, just stop.</p>
-        <p>Enjoy the experience as it takes shape.</p>
+        <p>When you are ready, touch start.</p>
         <p class="muted-text">Take care of yourself: stay clear of traffic, stairs, escalators and platform edges.</p>
       </div>
 
@@ -1639,7 +1792,7 @@ function renderResultsPage() {
       ${renderTopbar('5 / Traces')}
 
       <div class="content">
-        <h1>Thank you for your performance.</h1>
+        <h1>Thank you for your performative walking.</h1>
         <p>These are the traces your walk has left. Share them, keep them, or let them go.</p>
 
         <div class="trace-stats">
@@ -1659,10 +1812,28 @@ function renderResultsPage() {
 
       <footer class="footer-actions stacked-actions">
         <button id="share-button" class="primary-button" data-needs-files type="button" disabled>Preparing files…</button>
-        <div class="button-row">
+        <div class="button-row three-buttons">
           <button id="download-button" class="secondary-button" data-needs-files type="button" disabled>Download</button>
           <button id="finish-button" class="secondary-button" type="button">Delete</button>
+          <button id="close-button" class="secondary-button" type="button">Close</button>
         </div>
+      </footer>
+    </section>
+  `
+}
+
+// Browsers do not let a page close its own tab: this screen says that it can be closed.
+function renderEndPage() {
+  return `
+    <section class="screen">
+      <div class="content cover-content">
+        <div class="project-tag">${PROJECT_TITLE}</div>
+        <p>You can close this page now.</p>
+        <p class="muted-text">Your walk stays on this phone until you delete it or start a new one.</p>
+      </div>
+      <footer class="footer-actions stacked-actions">
+        <button id="new-walk-button" class="primary-button" type="button">New walk</button>
+        <button id="back-to-traces" class="secondary-button" type="button">Back to the traces</button>
       </footer>
     </section>
   `
@@ -1674,8 +1845,12 @@ function getMarkup() {
       return renderCoverPage()
     case 'intro':
       return renderIntroPage()
+    case 'name':
+      return renderNamePage()
     case 'setup':
       return renderSetupPage()
+    case 'moving':
+      return renderMovingPage()
     case 'calibration':
       return renderCalibrationPage()
     case 'score':
@@ -1684,6 +1859,8 @@ function getMarkup() {
       return renderPerformancePage()
     case 'results':
       return renderResultsPage()
+    case 'end':
+      return renderEndPage()
   }
 }
 
@@ -1703,6 +1880,7 @@ function renderApp() {
   bindEvents()
 
   if (state.page === 'setup') updateSetupValues()
+  if (state.page === 'moving') updateMovingPage()
 
   if (state.page === 'results') {
     window.requestAnimationFrame(() => {
@@ -1749,7 +1927,7 @@ function bindEvents() {
     if (start) start.disabled = !state.consentAccepted
   })
   onClick('#open-consent', () => openDialog('#consent-dialog'))
-  onClick('#start-button', () => goTo('setup'))
+  onClick('#start-button', () => goTo('name'))
   onClick('#recover-button', () => recoverDraft())
   onClick('#discard-button', () => {
     if (!window.confirm('Delete the saved walk from this device?')) return
@@ -1757,31 +1935,44 @@ function bindEvents() {
     renderApp()
   })
 
+  // Name
+  document.querySelector<HTMLInputElement>('#nickname-input')?.addEventListener('input', (event) => {
+    state.nickname = (event.currentTarget as HTMLInputElement).value
+    const button = document.querySelector<HTMLButtonElement>('#nickname-button')
+    if (button) button.disabled = !state.nickname.trim()
+  })
+  onClick('#nickname-button', () => goTo('setup'))
+  onClick('#anonymous-button', () => {
+    state.nickname = ''
+    goTo('setup')
+  })
+  onClick('#back-to-name', () => goTo('name'))
+
   // Step
   onClick('#back-to-intro', () => goTo('intro'))
   document.querySelector<HTMLInputElement>('#height-input')?.addEventListener('input', (event) => {
     state.heightCm = (event.currentTarget as HTMLInputElement).value
-    const height = Number(state.heightCm)
-    if (height >= MIN_HEIGHT_CM && height <= MAX_HEIGHT_CM) {
-      setStepLength(Math.round(height * STEP_TO_HEIGHT_RATIO), 'height')
-    } else {
-      clearStepLength()
-    }
+    // With another way of moving the unit does not come from height.
+    if (state.movementMode !== 'walk') return
+    const step = getHeightStep()
+    if (step !== null) setStepLength(step, 'height')
+    else clearStepLength()
     updateSetupValues()
   })
   const adjustStep = (change: number) => {
-    setStepLength(Math.min(150, Math.max(10, Number(state.stepLengthCm) + change)), 'adjusted')
+    setStepLength(Math.min(300, Math.max(5, Number(state.stepLengthCm) + change)), 'adjusted')
     updateSetupValues()
   }
   onClick('#step-minus', () => adjustStep(-1))
   onClick('#step-plus', () => adjustStep(1))
-  onClick('#open-options', () => openDialog('#options-dialog'))
-  document.querySelector<HTMLInputElement>('#alternative-input')?.addEventListener('input', (event) => {
-    state.alternativeMovementParameters = (event.currentTarget as HTMLInputElement).value
+  onClick('#open-options', () => goTo('moving'))
+
+  // Ways of moving
+  onClick('#back-to-step', () => goTo('setup'))
+  document.querySelectorAll<HTMLInputElement>('.moving-content input').forEach((input) => {
+    input.addEventListener('input', updateMovingPage)
   })
-  document.querySelector<HTMLInputElement>('#foot-length-input')?.addEventListener('input', (event) => {
-    state.footLengthCm = (event.currentTarget as HTMLInputElement).value
-  })
+  onClick('#apply-movement', () => applyMovement())
   onClick('#to-calibration-button', () => goTo('calibration'))
 
   // Calibration
@@ -1817,6 +2008,13 @@ function bindEvents() {
   onClick('#share-button', () => void sharePreparedFiles())
   onClick('#download-button', () => void downloadPreparedFiles())
   onClick('#finish-button', () => finishAndDelete())
+  onClick('#close-button', () => goTo('end'))
+  onClick('#back-to-traces', () => goTo('results'))
+  onClick('#new-walk-button', () => {
+    // The walk just made stays saved and can still be recovered from the welcome screen.
+    resetAllState()
+    renderApp()
+  })
   onClick('#copy-email', async (button) => {
     try {
       await navigator.clipboard.writeText(RECIPIENT_EMAIL)
