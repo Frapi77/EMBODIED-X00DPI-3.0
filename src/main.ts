@@ -3,13 +3,35 @@ import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { toJpeg } from 'html-to-image'
 
-type Page = 'intro' | 'setup' | 'calibration' | 'performance' | 'results' | 'close'
+type Page = 'cover' | 'intro' | 'setup' | 'calibration' | 'score' | 'performance' | 'results'
 
-const PROJECT_TITLE = 'EMBODIED XX0 beta'
+const APP_VERSION = '3.0.0'
+const PROJECT_TITLE = 'EMBODIED XX0 3.0'
 const RECIPIENT_EMAIL = 'mail.francescopi@gmail.com'
 
-const SCANNER_SPEED_M_PER_HOUR = 883
+// 70 A4 copies per minute, fed short side first: 70 x 210 mm = 245 mm/s = 882 m/h.
+const SCANNER_SPEED_M_PER_HOUR = 882
 const SCANNER_SPEED_M_PER_SECOND = SCANNER_SPEED_M_PER_HOUR / 3600
+
+// Beeps are placed on the audio clock slightly ahead of time, so they do not inherit timer jitter.
+const BEEP_LOOKAHEAD_MS = 150
+// Common height-based estimate of step length at an ordinary pace (0.415 / 0.413 for men / women).
+const STEP_TO_HEIGHT_RATIO = 0.414
+const MIN_HEIGHT_CM = 100
+const MAX_HEIGHT_CM = 230
+
+const COUNTDOWN_FROM = 3
+
+// Voice recordings, one per screen, in public/audio.
+const VOICE_CLIPS = {
+  welcome: '1-welcome.mp3',
+  step: '2-step.mp3',
+  sensors: '3-sensors.mp3',
+  fewSteps: '4-few-steps.mp3',
+  score: '5-score.mp3',
+}
+const DRAFT_KEY = 'embodied-xx0-3-draft'
+const DRAFT_SAVE_EVERY_MS = 5000
 
 type RelativeTimeMs = number | ''
 
@@ -18,6 +40,21 @@ type TheoreticalStep = {
   absoluteTimeMs: number
   relativeTimeMs: number
   matched: boolean
+  sounded: boolean
+}
+
+type DetectedStep = {
+  index: number
+  absoluteTimeMs: number
+  relativeTimeMs: number
+  nearestStepIndex: number
+  misalignmentMs: number
+  matched: boolean
+}
+
+type Interruption = {
+  startMs: number
+  endMs: number | null
 }
 
 type GpsPoint = {
@@ -35,7 +72,9 @@ type ShareNavigator = Navigator & {
 type AppState = {
   page: Page
   consentAccepted: boolean
+  heightCm: string
   stepLengthCm: string
+  stepLengthSource: 'height' | 'adjusted'
   footLengthCm: string
   alternativeMovementParameters: string
   calculatedIntervalSec: number | null
@@ -45,6 +84,7 @@ type AppState = {
   gpsEnabled: boolean
   gpsDenied: boolean
   calibrationRunning: boolean
+  countdown: number | null
   sessionRunning: boolean
 
   sensitivity: number
@@ -64,9 +104,11 @@ type AppState = {
 }
 
 const state: AppState = {
-  page: 'intro',
+  page: 'cover',
   consentAccepted: false,
+  heightCm: '',
   stepLengthCm: '',
+  stepLengthSource: 'height',
   footLengthCm: '',
   alternativeMovementParameters: '',
   calculatedIntervalSec: null,
@@ -76,6 +118,7 @@ const state: AppState = {
   gpsEnabled: false,
   gpsDenied: false,
   calibrationRunning: false,
+  countdown: null,
   sessionRunning: false,
 
   sensitivity: 6,
@@ -100,6 +143,11 @@ let liveTimer: number | null = null
 let theoreticalStepTimeout: number | null = null
 let audioContext: AudioContext | null = null
 
+// One single element for every clip: once a tap has started it, phones let it play the next ones.
+const voice = new Audio()
+let voiceMuted = false
+let currentClip = ''
+
 let gpsWatchId: number | null = null
 let latestGps: GpsPoint | null = null
 
@@ -110,12 +158,65 @@ let gravityBaseline = 9.81
 let theoreticalStepIndex = 0
 
 let resultsMap: L.Map | null = null
+let resultsTiles: L.TileLayer | null = null
 let resultsPolyline: L.Polyline | null = null
 let resultsStartMarker: L.CircleMarker | null = null
 let resultsEndMarker: L.CircleMarker | null = null
 
 const theoreticalStepsStore: TheoreticalStep[] = []
 const gpsTrack: GpsPoint[] = []
+const detectedStepsStore: DetectedStep[] = []
+const interruptions: Interruption[] = []
+const matchedStepIndexes = new Set<number>()
+
+let wakeLock: WakeLockSentinel | null = null
+let draftTimer: number | null = null
+let pendingOscillators: OscillatorNode[] = []
+let audioOutputLatencyMs = 0
+let countdownTimer: number | null = null
+let endArmedTimer: number | null = null
+let preparedFiles: File[] = []
+let filesSaved = false
+
+function getClipForScreen(): string {
+  switch (state.page) {
+    case 'cover':
+      return ''
+    case 'intro':
+      return VOICE_CLIPS.welcome
+    case 'setup':
+      return VOICE_CLIPS.step
+    case 'calibration':
+      return state.motionEnabled ? VOICE_CLIPS.fewSteps : VOICE_CLIPS.sensors
+    case 'score':
+      return VOICE_CLIPS.score
+    case 'performance':
+    case 'results':
+      // Silent: during the walk nothing may cover the beep.
+      return ''
+  }
+}
+
+function playVoice() {
+  voice.pause()
+  if (!currentClip || voiceMuted) return
+  voice.src = `audio/${currentClip}`
+  voice.play().catch((error) => console.info('Voice not played.', error))
+}
+
+// Screens can be redrawn while the voice is speaking: it restarts only when the screen changes.
+function updateVoice() {
+  const clip = getClipForScreen()
+  if (clip === currentClip) return
+  currentClip = clip
+  playVoice()
+}
+
+function preloadVoice() {
+  Object.values(VOICE_CLIPS).forEach((clip) => {
+    fetch(`audio/${clip}`).catch(() => undefined)
+  })
+}
 
 function escapeHtml(value: string) {
   return value
@@ -145,7 +246,11 @@ function applySensitivity(value: number) {
   state.sensitivity = value
   const mapped = mapSensitivity(value)
   state.peakThreshold = mapped.threshold
-  state.refractoryMs = mapped.refractory
+  // The refractory window must stay well below the walker's own interval, or real steps are discarded.
+  state.refractoryMs =
+    state.calculatedIntervalMs !== null
+      ? Math.min(mapped.refractory, Math.round(state.calculatedIntervalMs * 0.6))
+      : mapped.refractory
 }
 
 applySensitivity(state.sensitivity)
@@ -154,8 +259,15 @@ function formatElapsed(ms: number) {
   return `${(ms / 1000).toFixed(1)} s`
 }
 
+function formatMisalignment() {
+  if (matchedStepIndexes.size === 0) return '–'
+  const value = Math.round(state.currentMisalignmentMs)
+  if (value === 0) return 'on the beep'
+  return `${Math.abs(value)} ms ${value > 0 ? 'late' : 'early'}`
+}
+
 function getElapsedTimeMs() {
-  if (state.sessionRunning && startTime !== null) return Date.now() - startTime
+  if (state.sessionRunning && startTime !== null) return Math.max(0, Date.now() - startTime)
   if (!state.sessionRunning && startTime !== null && stopTime !== null) return stopTime - startTime
   return 0
 }
@@ -190,6 +302,12 @@ function resetSessionData() {
   latestGps = null
   gpsTrack.length = 0
   theoreticalStepsStore.length = 0
+  detectedStepsStore.length = 0
+  interruptions.length = 0
+  matchedStepIndexes.clear()
+  audioOutputLatencyMs = 0
+  preparedFiles = []
+  filesSaved = false
 
   resetSignalState()
 }
@@ -203,6 +321,112 @@ function clearSessionTimers() {
     window.clearTimeout(theoreticalStepTimeout)
     theoreticalStepTimeout = null
   }
+  if (draftTimer !== null) {
+    window.clearInterval(draftTimer)
+    draftTimer = null
+  }
+  pendingOscillators.forEach((oscillator) => oscillator.stop())
+  pendingOscillators = []
+}
+
+async function requestWakeLock() {
+  if (!('wakeLock' in navigator) || wakeLock) return
+  try {
+    wakeLock = await navigator.wakeLock.request('screen')
+    wakeLock.addEventListener('release', () => {
+      wakeLock = null
+    })
+    if (!state.sessionRunning && state.countdown === null) releaseWakeLock()
+  } catch (error) {
+    console.warn('Screen wake lock not available.', error)
+  }
+}
+
+function releaseWakeLock() {
+  void wakeLock?.release()
+  wakeLock = null
+}
+
+// The draft stays on this device only. It exists so that a call or a closed tab does not erase a walk.
+function saveDraft() {
+  if (startTime === null || theoreticalStepsStore.length === 0) return
+  try {
+    localStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({
+        startTime,
+        stopTime: stopTime ?? Date.now(),
+        audioOutputLatencyMs,
+        state,
+        gpsTrack,
+        theoreticalStepsStore,
+        detectedStepsStore,
+        interruptions,
+      }),
+    )
+  } catch (error) {
+    console.warn('Session draft could not be saved.', error)
+  }
+}
+
+function hasDraft() {
+  try {
+    return localStorage.getItem(DRAFT_KEY) !== null
+  } catch {
+    return false
+  }
+}
+
+function clearDraft() {
+  try {
+    localStorage.removeItem(DRAFT_KEY)
+  } catch {
+    // Storage unavailable: nothing was saved.
+  }
+}
+
+function recoverDraft() {
+  try {
+    const draft = JSON.parse(localStorage.getItem(DRAFT_KEY) ?? '')
+    resetSessionData()
+    Object.assign(state, draft.state, {
+      page: 'results',
+      countdown: null,
+      sessionRunning: false,
+      calibrationRunning: false,
+      motionEnabled: false,
+      gpsEnabled: false,
+    })
+    startTime = draft.startTime
+    stopTime = draft.stopTime
+    audioOutputLatencyMs = draft.audioOutputLatencyMs
+    gpsTrack.push(...draft.gpsTrack)
+    theoreticalStepsStore.push(...draft.theoreticalStepsStore)
+    detectedStepsStore.push(...draft.detectedStepsStore)
+    interruptions.push(...draft.interruptions)
+    state.elapsedTime = formatElapsed(getElapsedTimeMs())
+  } catch (error) {
+    console.error(error)
+    clearDraft()
+    alert('The saved session could not be recovered.')
+  }
+  renderApp()
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'hidden') voice.pause()
+  if (!state.sessionRunning || startTime === null) return
+
+  if (document.visibilityState === 'hidden') {
+    interruptions.push({ startMs: Date.now() - startTime, endMs: null })
+    saveDraft()
+    return
+  }
+
+  const last = interruptions[interruptions.length - 1]
+  if (last && last.endMs === null) last.endMs = Date.now() - startTime
+  void requestWakeLock()
+  if (audioContext && audioContext.state !== 'running') void audioContext.resume()
 }
 
 function stopGpsWatch() {
@@ -216,6 +440,7 @@ function destroyResultsMap() {
   if (resultsMap) {
     resultsMap.remove()
     resultsMap = null
+    resultsTiles = null
   }
   resultsPolyline = null
   resultsStartMarker = null
@@ -227,9 +452,11 @@ function resetAllState() {
   stopGpsWatch()
   destroyResultsMap()
 
-  state.page = 'intro'
+  state.page = 'cover'
   state.consentAccepted = false
+  state.heightCm = ''
   state.stepLengthCm = ''
+  state.stepLengthSource = 'height'
   state.footLengthCm = ''
   state.alternativeMovementParameters = ''
   state.calculatedIntervalSec = null
@@ -247,10 +474,12 @@ function resetAllState() {
   resetSessionData()
 }
 
-function playBeep() {
+function playBeep(delayMs: number) {
   if (!audioContext) return
 
-  const now = audioContext.currentTime
+  const now = audioContext.currentTime + Math.max(0, delayMs) / 1000
+  const latency = (audioContext.baseLatency || 0) + (audioContext.outputLatency || 0)
+  audioOutputLatencyMs = Math.max(audioOutputLatencyMs, Math.round(latency * 1000))
   const oscillator1 = audioContext.createOscillator()
   const oscillator2 = audioContext.createOscillator()
   const gainNode = audioContext.createGain()
@@ -274,6 +503,7 @@ function playBeep() {
   oscillator2.start(now)
   oscillator1.stop(now + 0.2)
   oscillator2.stop(now + 0.2)
+  pendingOscillators = [oscillator1, oscillator2]
 }
 
 function getMotionValue(event: DeviceMotionEvent) {
@@ -303,22 +533,6 @@ function getMotionValue(event: DeviceMotionEvent) {
   return null
 }
 
-function findBestUnmatchedTheoreticalStep(now: number) {
-  let best: TheoreticalStep | null = null
-  let bestDistance = Number.POSITIVE_INFINITY
-
-  for (const step of theoreticalStepsStore) {
-    if (step.matched) continue
-    const distance = Math.abs(now - step.absoluteTimeMs)
-    if (distance < bestDistance) {
-      best = step
-      bestDistance = distance
-    }
-  }
-
-  return best
-}
-
 function updatePerformanceMetricsOnly() {
   const elapsed = document.querySelector<HTMLElement>('[data-metric="elapsed-time"]')
   if (elapsed) elapsed.textContent = state.elapsedTime
@@ -330,13 +544,29 @@ function updatePerformanceMetricsOnly() {
   if (detected) detected.textContent = String(state.detectedSteps)
 
   const misalignment = document.querySelector<HTMLElement>('[data-metric="current-misalignment"]')
-  if (misalignment) misalignment.textContent = `${Math.round(state.currentMisalignmentMs)} ms`
+  if (misalignment) misalignment.textContent = formatMisalignment()
 
   const drift = document.querySelector<HTMLElement>('[data-metric="cumulative-drift"]')
   if (drift) drift.textContent = `${Math.round(state.cumulativeDriftMs)} ms`
 
   const distance = document.querySelector<HTMLElement>('[data-metric="distance"]')
   if (distance) distance.textContent = `${state.distanceMeters.toFixed(2)} m`
+}
+
+function updateCalibrationMetricsOnly() {
+  const values: Record<string, string> = {
+    'calibration-steps': String(state.calibrationDetectedSteps),
+    'motion-source': state.motionSource,
+    'gps-points': state.gpsEnabled ? 'on' : 'off',
+    'motion-signal': state.motionSignal.toFixed(3),
+    sensitivity: String(state.sensitivity),
+    threshold: state.peakThreshold.toFixed(2),
+    refractory: `${state.refractoryMs} ms`,
+  }
+  for (const [name, value] of Object.entries(values)) {
+    const element = document.querySelector<HTMLElement>(`[data-metric="${name}"]`)
+    if (element) element.textContent = value
+  }
 }
 
 function refreshPerformanceOrRender() {
@@ -348,15 +578,34 @@ function refreshPerformanceOrRender() {
 }
 
 function registerDetectedStep(now: number) {
+  if (startTime === null || state.calculatedIntervalMs === null) return
   state.detectedSteps += 1
 
-  const best = findBestUnmatchedTheoreticalStep(now)
-  if (best) {
-    best.matched = true
-    const misalignment = now - best.absoluteTimeMs
+  // Compare with the nearest beep on the time grid, including one that has not sounded yet:
+  // otherwise a step that anticipates its beep could never be recorded as early.
+  const relativeTimeMs = now - startTime
+  const gridIndex = Math.max(0, Math.round(relativeTimeMs / state.calculatedIntervalMs))
+  const misalignment = relativeTimeMs - gridIndex * state.calculatedIntervalMs
+  const stepIndex = gridIndex + 1
+
+  // One step per beep. Further detections are kept in the data as unmatched.
+  const matched = !matchedStepIndexes.has(stepIndex)
+  if (matched) {
+    matchedStepIndexes.add(stepIndex)
+    const theoretical = theoreticalStepsStore[gridIndex]
+    if (theoretical) theoretical.matched = true
     state.currentMisalignmentMs = misalignment
     state.cumulativeDriftMs += misalignment
   }
+
+  detectedStepsStore.push({
+    index: state.detectedSteps,
+    absoluteTimeMs: now,
+    relativeTimeMs,
+    nearestStepIndex: stepIndex,
+    misalignmentMs: misalignment,
+    matched,
+  })
 
   refreshPerformanceOrRender()
 }
@@ -375,7 +624,6 @@ function handleMotionEvent(event: DeviceMotionEvent) {
   if (state.calibrationRunning && crossedUp && enoughTimePassed) {
     lastDetectedStepTime = now
     state.calibrationDetectedSteps += 1
-    renderApp()
   }
 
   if (state.sessionRunning && crossedUp && enoughTimePassed) {
@@ -384,6 +632,7 @@ function handleMotionEvent(event: DeviceMotionEvent) {
   }
 
   previousSignal = state.motionSignal
+  if (state.page === 'calibration') updateCalibrationMetricsOnly()
 }
 
 async function enableMotion() {
@@ -392,26 +641,29 @@ async function enableMotion() {
       requestPermission?: () => Promise<'granted' | 'denied'>
     }
 
-    if (
-      typeof MotionEventWithPermission !== 'undefined' &&
-      typeof MotionEventWithPermission.requestPermission === 'function'
-    ) {
+    if (typeof MotionEventWithPermission.requestPermission === 'function') {
       const permission = await MotionEventWithPermission.requestPermission()
       if (permission !== 'granted') {
-        alert('Motion permission denied.')
+        alert('Motion access was denied. Steps cannot be detected without it.')
         return
       }
     }
 
     window.removeEventListener('devicemotion', handleMotionEvent)
     window.addEventListener('devicemotion', handleMotionEvent)
-
     state.motionEnabled = true
-    renderApp()
   } catch (error) {
     console.error(error)
     alert('Unable to enable motion on this device/browser.')
   }
+}
+
+// One tap: motion first (iOS needs the tap for it), then GPS, then step detection starts by itself.
+async function activateSensors() {
+  await enableMotion()
+  if (!state.motionEnabled) return
+  startCalibration()
+  enableGps()
 }
 
 function haversineDistanceMeters(lat1: number, lon1: number, lat2: number, lon2: number) {
@@ -484,7 +736,8 @@ function addGpsPoint(position: GeolocationPosition) {
 
 function enableGps() {
   if (!navigator.geolocation) {
-    alert('Geolocation is not supported on this device/browser.')
+    state.gpsDenied = true
+    renderApp()
     return
   }
 
@@ -508,7 +761,6 @@ function enableGps() {
       state.gpsEnabled = false
       state.gpsDenied = true
       renderApp()
-      alert('GPS denied or unavailable.')
     },
     {
       enableHighAccuracy: true,
@@ -529,6 +781,8 @@ function startGpsWatch() {
     },
     (error) => {
       console.error(error)
+      // A timeout or a lost signal is temporary: keep watching, or the rest of the route is lost.
+      if (error.code !== error.PERMISSION_DENIED) return
       state.gpsEnabled = false
       state.gpsDenied = true
       stopGpsWatch()
@@ -549,20 +803,15 @@ function startCalibration() {
   renderApp()
 }
 
-function resetCalibration() {
-  state.calibrationRunning = false
-  resetCalibrationData()
-  renderApp()
-}
-
-function pushTheoreticalStep(tsAbsolute: number) {
+function pushTheoreticalStep(tsAbsolute: number, sounded: boolean) {
   state.theoreticalSteps += 1
 
   theoreticalStepsStore.push({
     index: state.theoreticalSteps,
     absoluteTimeMs: tsAbsolute,
     relativeTimeMs: startTime !== null ? tsAbsolute - startTime : 0,
-    matched: false,
+    matched: matchedStepIndexes.has(state.theoreticalSteps),
+    sounded,
   })
 
   refreshPerformanceOrRender()
@@ -573,13 +822,16 @@ function scheduleNextTheoreticalStep() {
 
   const interval = state.calculatedIntervalMs
   const targetTime = startTime + theoreticalStepIndex * interval
-  const delay = Math.max(0, targetTime - Date.now())
+  const delay = Math.max(0, targetTime - BEEP_LOOKAHEAD_MS - Date.now())
 
   theoreticalStepTimeout = window.setTimeout(() => {
     if (!state.sessionRunning || startTime === null) return
 
-    pushTheoreticalStep(targetTime)
-    playBeep()
+    // After an interruption, missed beeps are recorded as silent instead of being fired in a burst.
+    const remainingMs = targetTime - Date.now()
+    const sounded = remainingMs > -interval / 2 && audioContext?.state === 'running'
+    pushTheoreticalStep(targetTime, sounded)
+    if (sounded) playBeep(remainingMs)
 
     theoreticalStepIndex += 1
     scheduleNextTheoreticalStep()
@@ -597,24 +849,70 @@ async function ensureAudioContext() {
     }
   }
 
-  if (audioContext?.state === 'suspended') {
+  if (audioContext && audioContext.state !== 'running') {
     await audioContext.resume()
   }
 }
 
 async function startSession() {
   if (!state.calculatedIntervalMs || !state.motionEnabled || state.sessionRunning) return
+  if (state.countdown !== null) return
+  if (
+    theoreticalStepsStore.length > 0 &&
+    !window.confirm('Start a new walk? The data of the previous one will be erased.')
+  ) {
+    return
+  }
 
   state.calibrationRunning = false
   clearSessionTimers()
   resetSessionData()
+  clearDraft()
 
+  // Sound must be unlocked by the tap itself, before the countdown.
+  state.countdown = COUNTDOWN_FROM
+  state.page = 'performance'
+  renderApp()
+  void requestWakeLock()
+  await ensureAudioContext()
+
+  countdownTimer = window.setInterval(() => {
+    if (state.countdown === null) return
+    state.countdown -= 1
+    if (state.countdown > 0) {
+      const element = document.querySelector<HTMLElement>('#countdown')
+      if (element) element.textContent = String(state.countdown)
+      return
+    }
+    clearCountdown()
+    beginWalk()
+  }, 1000)
+}
+
+function clearCountdown() {
+  if (countdownTimer !== null) window.clearInterval(countdownTimer)
+  countdownTimer = null
+  state.countdown = null
+}
+
+function cancelCountdown() {
+  clearCountdown()
+  releaseWakeLock()
+  state.page = 'score'
+  renderApp()
+}
+
+function beginWalk() {
+  resetSignalState()
   state.sessionRunning = true
+  updateVoice()
+
+  // Time zero coincides with the first beep, right after the countdown.
   startTime = Date.now()
   stopTime = null
   theoreticalStepIndex = 0
 
-  await ensureAudioContext()
+  draftTimer = window.setInterval(saveDraft, DRAFT_SAVE_EVERY_MS)
 
   scheduleNextTheoreticalStep()
 
@@ -635,44 +933,43 @@ function stopSession() {
 
   clearSessionTimers()
   stopGpsWatch()
+  releaseWakeLock()
+  saveDraft()
 
   state.elapsedTime = formatElapsed(getElapsedTimeMs())
   state.page = 'results'
   renderApp()
 }
 
-function confirmLeaveDuringSession() {
-  if (!state.sessionRunning) return true
-  alert('Please end the current session before leaving this page.')
-  return false
-}
-
-function formatCoordinate(value: number) {
-  return value.toFixed(6)
-}
-
 function buildCsvRows() {
-  const rows: string[][] = []
+  // Times are whole milliseconds and no value has exactly three decimals: spreadsheets set to
+  // Italian or German read "0.439" as 439.
+  const rows: (string | number)[][] = []
+  const ms = (value: number) => String(Math.round(value))
 
   rows.push(['section', 'field', 'value'])
 
   rows.push(['summary', 'project', PROJECT_TITLE])
+  rows.push(['summary', 'appVersion', APP_VERSION])
   rows.push(['summary', 'exportedAtIso', new Date().toISOString()])
   rows.push(['summary', 'consentAccepted', String(state.consentAccepted)])
+  rows.push(['summary', 'heightCm', state.heightCm])
   rows.push(['summary', 'stepLengthCm', state.stepLengthCm])
+  rows.push(['summary', 'stepLengthSource', state.stepLengthSource])
   rows.push(['summary', 'footLengthCm', state.footLengthCm])
   rows.push(['summary', 'alternativeMovementParameters', state.alternativeMovementParameters])
-  rows.push(['summary', 'calculatedIntervalSec', state.calculatedIntervalSec ?? ''])
-  rows.push(['summary', 'calculatedIntervalMs', state.calculatedIntervalMs ?? ''])
+  rows.push(['summary', 'scannerSpeedMetersPerHour', SCANNER_SPEED_M_PER_HOUR])
+  rows.push(['summary', 'calculatedIntervalMs', ms(state.calculatedIntervalMs ?? 0)])
   rows.push(['summary', 'sensitivity', state.sensitivity])
-  rows.push(['summary', 'peakThreshold', state.peakThreshold])
+  rows.push(['summary', 'peakThreshold', state.peakThreshold.toFixed(2)])
   rows.push(['summary', 'refractoryMs', state.refractoryMs])
-  rows.push(['summary', 'elapsedTime', state.elapsedTime])
+  rows.push(['summary', 'elapsedTimeMs', ms(getElapsedTimeMs())])
   rows.push(['summary', 'theoreticalSteps', state.theoreticalSteps])
   rows.push(['summary', 'detectedSteps', state.detectedSteps])
-  rows.push(['summary', 'cumulativeDriftMs', state.cumulativeDriftMs])
-  rows.push(['summary', 'currentMisalignmentMs', state.currentMisalignmentMs])
-  rows.push(['summary', 'distanceMeters', state.distanceMeters])
+  rows.push(['summary', 'cumulativeDriftMs', ms(state.cumulativeDriftMs)])
+  rows.push(['summary', 'matchedSteps', detectedStepsStore.filter((step) => step.matched).length])
+  rows.push(['summary', 'audioOutputLatencyMs', audioOutputLatencyMs])
+  rows.push(['summary', 'distanceMeters', state.distanceMeters.toFixed(2)])
   rows.push(['summary', 'gpsPoints', state.gpsPoints])
 
   rows.push([])
@@ -684,22 +981,58 @@ function buildCsvRows() {
       String(index + 1),
       String(point.lat),
       String(point.lng),
-      String(point.acc),
+      point.acc.toFixed(1),
       String(point.absoluteTimeMs),
       String(point.relativeTimeMs),
     ])
   })
 
   rows.push([])
-  rows.push(['theoreticalSteps', 'index', 'absoluteTimeMs', 'relativeTimeMs', 'matched'])
+  rows.push(['theoreticalSteps', 'index', 'absoluteTimeMs', 'relativeTimeMs', 'matched', 'sounded'])
 
   theoreticalStepsStore.forEach((step) => {
     rows.push([
       'theoreticalSteps',
       String(step.index),
-      String(step.absoluteTimeMs),
-      String(step.relativeTimeMs),
+      ms(step.absoluteTimeMs),
+      ms(step.relativeTimeMs),
       String(step.matched),
+      String(step.sounded),
+    ])
+  })
+
+  rows.push([])
+  rows.push([
+    'detectedSteps',
+    'index',
+    'absoluteTimeMs',
+    'relativeTimeMs',
+    'nearestStepIndex',
+    'misalignmentMs',
+    'matched',
+  ])
+
+  detectedStepsStore.forEach((step) => {
+    rows.push([
+      'detectedSteps',
+      step.index,
+      ms(step.absoluteTimeMs),
+      ms(step.relativeTimeMs),
+      step.nearestStepIndex,
+      ms(step.misalignmentMs),
+      String(step.matched),
+    ])
+  })
+
+  rows.push([])
+  rows.push(['interruptions', 'index', 'startMs', 'endMs'])
+
+  interruptions.forEach((interruption, index) => {
+    rows.push([
+      'interruptions',
+      index + 1,
+      ms(interruption.startMs),
+      interruption.endMs === null ? '' : ms(interruption.endMs),
     ])
   })
 
@@ -714,7 +1047,7 @@ function buildCsvString() {
 
 function buildCsvFile() {
   const csv = buildCsvString()
-  return new File([csv], `embodied-xx0-beta-session-${safeIsoFilenamePart()}.csv`, {
+  return new File([csv], `embodied-xx0-3.0-session-${safeIsoFilenamePart()}.csv`, {
     type: 'text/csv;charset=utf-8;',
   })
 }
@@ -747,7 +1080,7 @@ function buildGpxString() {
 
 function buildGpxFile() {
   const gpx = buildGpxString()
-  return new File([gpx], `embodied-xx0-beta-track-${safeIsoFilenamePart()}.gpx`, {
+  return new File([gpx], `embodied-xx0-3.0-track-${safeIsoFilenamePart()}.gpx`, {
     type: 'application/gpx+xml',
   })
 }
@@ -760,7 +1093,7 @@ function downloadFile(file: File) {
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000)
 }
 
 function buildFallbackRouteSvg() {
@@ -846,12 +1179,11 @@ async function svgToJpegFile(svg: string, filename: string) {
 }
 
 async function buildMapJpegFile() {
-  const filename = `embodied-xx0-beta-map-${safeIsoFilenamePart()}.jpg`
+  const filename = `embodied-xx0-3.0-map-${safeIsoFilenamePart()}.jpg`
   const mapElement = document.querySelector<HTMLElement>('#results-map')
 
-  if (mapElement) {
+  if (mapElement && gpsTrack.length > 0) {
     try {
-      await new Promise((resolve) => window.setTimeout(resolve, 900))
       const dataUrl = await toJpeg(mapElement, {
         cacheBust: true,
         pixelRatio: 2,
@@ -868,70 +1200,85 @@ async function buildMapJpegFile() {
   return svgToJpegFile(buildFallbackRouteSvg(), filename)
 }
 
-async function downloadAllSessionFiles() {
-  const csvFile = buildCsvFile()
-  downloadFile(csvFile)
-
-  if (gpsTrack.length > 0) {
-    const gpxFile = buildGpxFile()
-    downloadFile(gpxFile)
-  }
-
-  const jpegFile = await buildMapJpegFile()
-  downloadFile(jpegFile)
+function waitForMapTiles() {
+  return new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 4000)
+    resultsTiles?.once('load', () => window.setTimeout(resolve, 300))
+  })
 }
 
-async function sendSessionData() {
-  const files: File[] = [buildCsvFile()]
-
-  if (gpsTrack.length > 0) {
-    files.push(buildGpxFile())
+// Files are built while the walker looks at the map: phones only open the share sheet
+// if it is called immediately after the tap.
+async function prepareFiles() {
+  if (preparedFiles.length === 0) {
+    const files = [buildCsvFile()]
+    if (gpsTrack.length > 0) {
+      files.push(buildGpxFile())
+      await waitForMapTiles()
+      if (state.page !== 'results') return
+      try {
+        files.push(await buildMapJpegFile())
+      } catch (error) {
+        console.warn('Map image not available.', error)
+      }
+    }
+    if (state.page !== 'results') return
+    preparedFiles = files
   }
 
-  files.push(await buildMapJpegFile())
+  document.querySelectorAll<HTMLButtonElement>('[data-needs-files]').forEach((button) => {
+    button.disabled = false
+  })
+  const share = document.querySelector<HTMLButtonElement>('#share-button')
+  if (share) share.textContent = 'Share files'
+}
 
+// Some browsers refuse to share .gpx files: the same track then travels as a .txt file.
+function getShareableFiles() {
   const shareNavigator = navigator as ShareNavigator
+  if (!shareNavigator.share || !shareNavigator.canShare) return null
+  if (shareNavigator.canShare({ files: preparedFiles })) return preparedFiles
 
-  if (shareNavigator.share && shareNavigator.canShare?.({ files })) {
+  const renamed = preparedFiles.map((file) =>
+    file.name.endsWith('.gpx') ? new File([file], `${file.name}.txt`, { type: 'text/plain' }) : file,
+  )
+  return shareNavigator.canShare({ files: renamed }) ? renamed : null
+}
+
+async function downloadPreparedFiles() {
+  for (const file of preparedFiles) {
+    downloadFile(file)
+    await new Promise((resolve) => window.setTimeout(resolve, 400))
+  }
+  filesSaved = true
+}
+
+async function sharePreparedFiles() {
+  const files = getShareableFiles()
+
+  if (files) {
     try {
-      await shareNavigator.share({
-        title: PROJECT_TITLE,
-        text: 'Session files',
-        files,
-      })
+      await navigator.share({ title: PROJECT_TITLE, text: `${PROJECT_TITLE} / ${RECIPIENT_EMAIL}`, files })
+      filesSaved = true
       return
     } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
       console.error(error)
     }
   }
 
-  alert('This browser cannot send file attachments directly. The files will now be downloaded instead.')
-  await downloadAllSessionFiles()
+  alert('This browser cannot share files. They will be downloaded, so you can attach them to an email.')
+  await downloadPreparedFiles()
 }
 
-function deleteSessionData() {
-  const confirmed = window.confirm('Delete all current session data?')
-  if (!confirmed) return
+function finishAndDelete() {
+  const message = filesSaved
+    ? 'Delete this walk from the device and finish?'
+    : 'You have not shared or downloaded the files. Delete this walk anyway?'
+  if (!window.confirm(message)) return
 
-  state.page = 'intro'
-  state.consentAccepted = false
-  state.stepLengthCm = ''
-  state.footLengthCm = ''
-  state.alternativeMovementParameters = ''
-  state.calculatedIntervalSec = null
-  state.calculatedIntervalMs = null
-  state.calibrationRunning = false
-  state.sessionRunning = false
-  state.gpsEnabled = false
-  state.gpsDenied = false
-  state.motionEnabled = false
-
-  clearSessionTimers()
-  stopGpsWatch()
-  destroyResultsMap()
-  resetCalibrationData()
-  resetSessionData()
-
+  resetAllState()
+  clearDraft()
   renderApp()
 }
 
@@ -945,7 +1292,7 @@ function initOrUpdateResultsMap() {
       attributionControl: true,
     })
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    resultsTiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
       crossOrigin: true,
       maxZoom: 19,
@@ -1014,326 +1361,296 @@ function initOrUpdateResultsMap() {
   resultsMap.invalidateSize()
 }
 
-function renderIntroPage() {
+function setStepLength(stepCm: number, source: 'height' | 'adjusted') {
+  state.stepLengthCm = String(stepCm)
+  state.stepLengthSource = source
+  state.calculatedIntervalSec = stepCm / 100 / SCANNER_SPEED_M_PER_SECOND
+  state.calculatedIntervalMs = state.calculatedIntervalSec * 1000
+  applySensitivity(state.sensitivity)
+}
+
+function clearStepLength() {
+  state.stepLengthCm = ''
+  state.calculatedIntervalSec = null
+  state.calculatedIntervalMs = null
+}
+
+function updateSetupValues() {
+  const ready = state.calculatedIntervalSec !== null
+  const step = document.querySelector<HTMLElement>('#step-value')
+  if (step) step.textContent = ready ? `${state.stepLengthCm} cm` : '–'
+  const interval = document.querySelector<HTMLElement>('#interval-value')
+  if (interval) interval.textContent = ready ? `${state.calculatedIntervalSec!.toFixed(2)} s` : '–'
+
+  document.querySelectorAll<HTMLButtonElement>('[data-needs-step]').forEach((button) => {
+    button.disabled = !ready
+  })
+}
+
+function renderTopbar(label: string, backId = '') {
+  return `
+      <header class="topbar">
+        ${backId ? `<button id="${backId}" class="ghost-button" type="button">Back</button>` : ''}
+        <div class="project-tag">${label}</div>
+        <button id="voice-button" class="ghost-button voice-button" type="button" aria-pressed="${!voiceMuted}">${voiceMuted ? 'Voice off' : 'Voice on'}</button>
+      </header>`
+}
+
+function renderCoverPage() {
   return `
     <section class="screen">
-      <header class="topbar">
+      <div class="content cover-content">
         <div class="project-tag">${PROJECT_TITLE}</div>
-        <button class="lang-switch" type="button" disabled>IT</button>
-      </header>
+        <p>Put on your headphones, if you have them. A voice will guide you.</p>
+      </div>
+      <footer class="footer-actions">
+        <button id="begin-button" class="primary-button" type="button">Begin</button>
+      </footer>
+    </section>
+  `
+}
+
+function renderIntroPage() {
+  const recovery = hasDraft()
+    ? `
+        <section class="panel">
+          <p>A previous walk is saved on this device.</p>
+          <div class="button-row">
+            <button id="recover-button" class="secondary-button" type="button">Recover</button>
+            <button id="discard-button" class="secondary-button danger-button" type="button">Delete</button>
+          </div>
+        </section>`
+    : `
+        <p>We are about to join the pace of a scanning machine: ${SCANNER_SPEED_M_PER_HOUR} metres per hour, much slower than your usual walk.</p>
+        <p>This score will guide you, step by step, to tune your body to its rhythm. Take your time.</p>`
+
+  return `
+    <section class="screen">
+      ${renderTopbar(PROJECT_TITLE)}
 
       <div class="content">
-        <h1>Welcome to Embodied XX0 beta.</h1>
-        <p>We are about to join the pace of a scanning device.</p>
-        <p>This interface provides a score to progressively tune our bodies to its operative rhythm of 883 m/h.</p>
-
-        <section class="panel">
-          <h2>Data processing consent</h2>
-          <p>During the walk, this interface may collect step timing data, motion sensor data, and GPS location data.</p>
-          <p>If you choose to submit the session data at the end, these data may be stored, processed, and used for artistic research, documentation, and dissemination purposes.</p>
-
-          <label class="checkbox-row">
-            <input id="consent-checkbox" type="checkbox" ${state.consentAccepted ? 'checked' : ''} />
-            <span>I have read and understood the information and agree to proceed.</span>
-          </label>
-        </section>
+        <h1>Welcome.</h1>
+        ${recovery}
       </div>
 
-      <footer class="footer-actions">
-        <button id="start-button" class="primary-button" type="button">Let’s start</button>
+      <footer class="footer-actions stacked-actions">
+        <label class="checkbox-row">
+          <input id="consent-checkbox" type="checkbox" ${state.consentAccepted ? 'checked' : ''} />
+          <span>I have read the <button id="open-consent" class="link-button" type="button">data information</button> and agree to proceed.</span>
+        </label>
+        <button id="start-button" class="primary-button" type="button" ${state.consentAccepted ? '' : 'disabled'}>Let’s start</button>
       </footer>
+
+      <dialog id="consent-dialog" class="sheet">
+        <h2>Data processing consent</h2>
+        <p>During the walk, this interface may collect step timing data, motion sensor data, and GPS location data. Your height is used to estimate your step and is included in the session file.</p>
+        <p>A copy of the walk is kept on this device only, until you delete it.</p>
+        <p>If you choose to submit the session data at the end, these data may be stored, processed, and used for artistic research, documentation, and dissemination purposes.</p>
+        <p>Data are collected by Francesco Pizzocchero. To have yours deleted, write to ${RECIPIENT_EMAIL}.</p>
+        <button class="primary-button" data-close-dialog type="button">Close</button>
+      </dialog>
     </section>
   `
 }
 
 function renderSetupPage() {
-  const resultMarkup =
-    state.calculatedIntervalSec !== null
-      ? `
-        <section class="panel">
-          <div class="eyebrow">Calculated rhythm</div>
-          <div class="result-value">Your movement interval is ${state.calculatedIntervalSec.toFixed(2)} s</div>
-          <p>Sensitivity: <strong>${state.sensitivity}</strong></p>
-          <p>Threshold: <strong>${state.peakThreshold.toFixed(2)}</strong></p>
-          <p>Refractory window: <strong>${state.refractoryMs} ms</strong></p>
-        </section>
-      `
-      : ''
-
   return `
     <section class="screen">
-      <header class="topbar">
-        <button id="back-to-intro" class="ghost-button" type="button">Back</button>
-        <div class="project-tag">PAGE 2 / BODY SETUP</div>
-      </header>
+      ${renderTopbar('1 / Your step', 'back-to-intro')}
 
       <div class="content">
-        <h1>Body setup</h1>
-        <p>Before entering the score, we need to calibrate a few bodily metrics.</p>
-        <p>These values will be used to estimate movement interval and tune our pace to the scanner’s operative rhythm.</p>
+        <h1>Let’s begin with your body.</h1>
+        <p>How tall are you? Your height suggests your step, and your step your rhythm.</p>
+
+        <label class="big-field">
+          <input id="height-input" type="number" inputmode="numeric" min="${MIN_HEIGHT_CM}" max="${MAX_HEIGHT_CM}" placeholder="170" aria-label="Height in centimeters" value="${escapeHtml(state.heightCm)}" />
+          <span>cm</span>
+        </label>
 
         <section class="panel">
-          <label class="field">
-            <span>Step length (cm)</span>
-            <input id="step-length-input" type="number" inputmode="decimal" step="0.1" placeholder="e.g. 72" value="${escapeHtml(state.stepLengthCm)}" />
-          </label>
-
-          <label class="field">
-            <span>Foot length (optional)</span>
-            <input id="foot-length-input" type="number" inputmode="decimal" step="0.1" placeholder="e.g. 28" value="${escapeHtml(state.footLengthCm)}" />
-          </label>
-
-          <label class="field">
-            <span>Alternative movement parameters (optional)</span>
-            <textarea id="alternative-input" rows="4" placeholder="Jumping, longer stride, jaguar pace...">${escapeHtml(state.alternativeMovementParameters)}</textarea>
-          </label>
+          <div class="stepper">
+            <button id="step-minus" class="round-button" data-needs-step type="button" aria-label="Shorter step">−</button>
+            <div class="stepper-value">
+              <span class="metric-label">Your step, adjust it freely</span>
+              <strong id="step-value">–</strong>
+            </div>
+            <button id="step-plus" class="round-button" data-needs-step type="button" aria-label="Longer step">+</button>
+          </div>
+          <p class="centered">One beep every <strong id="interval-value">–</strong></p>
         </section>
 
-        ${resultMarkup}
+        <button id="open-options" class="link-button" type="button">Other ways of moving</button>
       </div>
 
-      <footer class="footer-actions stacked-actions">
-        <button id="calculate-button" class="primary-button" type="button">Calculate</button>
-        <button id="to-calibration-button" class="secondary-button" type="button" ${state.calculatedIntervalSec === null ? 'disabled' : ''}>
-          Continue to calibration
-        </button>
+      <footer class="footer-actions">
+        <button id="to-calibration-button" class="primary-button" data-needs-step type="button">Continue</button>
       </footer>
+
+      <dialog id="options-dialog" class="sheet">
+        <h2>Other ways of moving</h2>
+        <label class="field">
+          <span>Alternative movement (optional)</span>
+          <input id="alternative-input" type="text" placeholder="Jumping, longer stride, jaguar pace..." value="${escapeHtml(state.alternativeMovementParameters)}" />
+        </label>
+        <label class="field">
+          <span>Foot length in cm (optional)</span>
+          <input id="foot-length-input" type="number" inputmode="decimal" step="0.1" placeholder="28" value="${escapeHtml(state.footLengthCm)}" />
+        </label>
+        <button class="primary-button" data-close-dialog type="button">Done</button>
+      </dialog>
     </section>
   `
 }
 
 function renderCalibrationPage() {
-  const gpsText = state.gpsDenied ? 'Denied' : state.gpsEnabled ? 'Enabled' : 'Not enabled'
-  const calibrationText = state.calibrationRunning ? 'On' : 'Off'
+  const gpsText = state.gpsDenied ? 'GPS off: no map' : state.gpsEnabled ? 'GPS on' : 'Looking for GPS…'
+
+  const body = state.motionEnabled
+    ? `
+        <p>Walk as you normally do. With each step, the number should grow.</p>
+        <div class="hero-number" data-metric="calibration-steps">${state.calibrationDetectedSteps}</div>
+        <p class="centered muted-text">${gpsText}</p>
+        <button id="open-advanced" class="link-button" type="button">Not counting well?</button>`
+    : `
+        <p>Let’s see if your body and your phone can sense one another, and if our walk can leave a trace in space.</p>
+        <p>In a moment, your phone will ask for access to motion and location.</p>`
 
   return `
     <section class="screen">
-      <header class="topbar">
-        <button id="back-to-setup" class="ghost-button" type="button">Back</button>
-        <div class="project-tag">PAGE 3 / CALIBRATION</div>
-      </header>
+      ${renderTopbar('2 / Calibration', 'back-to-setup')}
 
       <div class="content">
-        <h1>Calibration</h1>
-        <p>This phase establishes the reliability of this specific entanglement.</p>
-        <p>Let’s check if our bodies can attune to one another, and if our walk can be spatially traced.</p>
-
-        <section class="panel">
-          <label class="field">
-            <span>Detection sensitivity</span>
-            <input id="sensitivity-slider" type="range" min="1" max="10" step="1" value="${state.sensitivity}" />
-          </label>
-
-          <div class="mini-info">
-            Sensitivity: <strong>${state.sensitivity}</strong><br>
-            Lower = stricter, higher = more reactive<br>
-            Threshold: <strong>${state.peakThreshold.toFixed(2)}</strong><br>
-            Refractory window: <strong>${state.refractoryMs} ms</strong>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="status-row">
-            <span>Motion</span>
-            <span class="status-pill ${state.motionEnabled ? '' : 'muted'}">${state.motionEnabled ? 'Enabled' : 'Not enabled'}</span>
-          </div>
-
-          <div class="status-row">
-            <span>GPS</span>
-            <span class="status-pill ${state.gpsEnabled ? '' : 'muted'}">${gpsText}</span>
-          </div>
-
-          <div class="status-row">
-            <span>Calibration</span>
-            <span class="status-pill ${state.calibrationRunning ? '' : 'muted'}">${calibrationText}</span>
-          </div>
-
-          <div class="status-row">
-            <span>Calibration detected steps</span>
-            <span class="status-pill">${state.calibrationDetectedSteps}</span>
-          </div>
-
-          <div class="status-row">
-            <span>Motion source</span>
-            <span class="status-pill muted">${state.motionSource}</span>
-          </div>
-
-          <div class="status-row">
-            <span>Motion signal</span>
-            <span class="status-pill muted">${state.motionSignal.toFixed(3)}</span>
-          </div>
-
-          <div class="status-row">
-            <span>GPS points</span>
-            <span class="status-pill muted">${state.gpsPoints}</span>
-          </div>
-        </section>
-
-        <section class="panel action-list">
-          <button id="enable-motion-button" class="secondary-button" type="button">Enable motion</button>
-          <button id="enable-gps-button" class="secondary-button" type="button">Enable GPS</button>
-          <button id="start-calibration-button" class="secondary-button" type="button">Start calibration</button>
-          <button id="reset-calibration-button" class="secondary-button" type="button">Reset calibration</button>
-        </section>
+        <h1>${state.motionEnabled ? 'Take a few steps.' : 'Let’s get to know each other.'}</h1>
+        ${body}
       </div>
 
       <footer class="footer-actions">
-        <button id="to-performance-button" class="primary-button" type="button" ${!state.motionEnabled || state.calculatedIntervalSec === null ? 'disabled' : ''}>
-          Confirm calibration
-        </button>
+        ${
+          state.motionEnabled
+            ? '<button id="to-score-button" class="primary-button" type="button">Continue</button>'
+            : '<button id="activate-button" class="primary-button" type="button">Activate sensors</button>'
+        }
+      </footer>
+
+      <dialog id="advanced-dialog" class="sheet">
+        <h2>Detection sensitivity</h2>
+        <p>Move right if steps are missed, left if too many are counted.</p>
+        <input id="sensitivity-slider" type="range" min="1" max="10" step="1" aria-label="Detection sensitivity" value="${state.sensitivity}" />
+        <div class="mini-info">
+          Sensitivity: <strong data-metric="sensitivity">${state.sensitivity}</strong><br>
+          Threshold: <strong data-metric="threshold">${state.peakThreshold.toFixed(2)}</strong><br>
+          Refractory window: <strong data-metric="refractory">${state.refractoryMs} ms</strong><br>
+          Motion signal: <strong data-metric="motion-signal">${state.motionSignal.toFixed(3)}</strong><br>
+          Motion source: <strong data-metric="motion-source">${state.motionSource}</strong>
+        </div>
+        <button class="primary-button" data-close-dialog type="button">Done</button>
+      </dialog>
+    </section>
+  `
+}
+
+function renderScorePage() {
+  return `
+    <section class="screen">
+      ${renderTopbar('3 / Score', 'back-to-calibration')}
+
+      <div class="content score-text">
+        <h1>We are now ready to begin.</h1>
+        <p>Take a breath. After the countdown, let each beep call one step.</p>
+        <p>Once we have started, keep walking, whatever happens.</p>
+        <p>Notice how your perceptions begin to shift, or how they don’t.</p>
+        <p>When you have had enough, just stop.</p>
+        <p>Enjoy the experience as it takes shape.</p>
+        <p class="muted-text">Take care of yourself: stay clear of traffic, stairs, escalators and platform edges.</p>
+      </div>
+
+      <footer class="footer-actions">
+        <button id="start-performance-button" class="primary-button" type="button">Start</button>
       </footer>
     </section>
   `
 }
 
 function renderPerformancePage() {
+  if (state.countdown !== null) {
+    return `
+    <section class="screen">
+      ${renderTopbar('4 / Performance')}
+      <div class="content countdown-content">
+        <div id="countdown" class="countdown" role="timer" aria-live="assertive">${state.countdown}</div>
+        <p class="centered">Let your first step meet the first beep.</p>
+      </div>
+      <footer class="footer-actions">
+        <button id="cancel-countdown-button" class="secondary-button" type="button">Cancel</button>
+      </footer>
+    </section>`
+  }
+
   return `
     <section class="screen">
-      <header class="topbar">
-        <button id="back-to-calibration" class="ghost-button" type="button">Back</button>
-        <div class="project-tag">PAGE 4 / PERFORMANCE</div>
-      </header>
+      ${renderTopbar('4 / Performance')}
 
       <div class="content">
-        <h1>Performance</h1>
-        <p>We are now ready to begin.</p>
-        <p>Once started, keep walking whatever happens.</p>
-        <p>Try to sense how your perceptions begin to shift.</p>
-        <p>Enjoy the experience as it takes place.</p>
-        <p>When you have had enough, take 10 more steps before stopping.</p>
+        <div class="hero-number" data-metric="elapsed-time">${state.elapsedTime}</div>
+        <p class="centered">Keep walking. Let the beep come to you.</p>
 
         <section class="metrics-grid">
           <div class="metric-card">
-            <span class="metric-label">Elapsed time</span>
-            <span class="metric-value" data-metric="elapsed-time">${state.elapsedTime}</span>
-          </div>
-
-          <div class="metric-card">
-            <span class="metric-label">Theoretical steps</span>
+            <span class="metric-label">Beeps</span>
             <span class="metric-value" data-metric="theoretical-steps">${state.theoreticalSteps}</span>
           </div>
-
           <div class="metric-card">
-            <span class="metric-label">Detected steps</span>
+            <span class="metric-label">Your steps</span>
             <span class="metric-value" data-metric="detected-steps">${state.detectedSteps}</span>
           </div>
-
           <div class="metric-card">
-            <span class="metric-label">Current misalignment</span>
-            <span class="metric-value" data-metric="current-misalignment">${Math.round(state.currentMisalignmentMs)} ms</span>
+            <span class="metric-label">Last step</span>
+            <span class="metric-value" data-metric="current-misalignment">${formatMisalignment()}</span>
           </div>
-
           <div class="metric-card">
             <span class="metric-label">Cumulative drift</span>
             <span class="metric-value" data-metric="cumulative-drift">${Math.round(state.cumulativeDriftMs)} ms</span>
           </div>
-
-          <div class="metric-card full-width">
-            <span class="metric-label">Distance</span>
-            <span class="metric-value" data-metric="distance">${state.distanceMeters.toFixed(2)} m</span>
-          </div>
         </section>
       </div>
 
-      <footer class="footer-actions stacked-actions">
-        <button id="start-performance-button" class="primary-button" type="button" ${state.sessionRunning ? 'disabled' : ''}>Start</button>
-        <button id="end-session-button" class="secondary-button danger-button" type="button" ${!state.sessionRunning ? 'disabled' : ''}>End session</button>
+      <footer class="footer-actions">
+        <button id="end-session-button" class="secondary-button danger-button" type="button">End session</button>
       </footer>
     </section>
   `
 }
 
 function renderResultsPage() {
-  const firstGps = gpsTrack[0]
-  const lastGps = gpsTrack[gpsTrack.length - 1]
-
   return `
     <section class="screen">
-      <header class="topbar">
-        <button id="back-to-performance" class="ghost-button" type="button">Back</button>
-        <div class="project-tag">PAGE 5 / RESULTS</div>
-      </header>
+      ${renderTopbar('5 / Traces')}
 
       <div class="content">
-        <h1>Results</h1>
-        <p>The session has ended.</p>
-        <p>This page gathers the temporal and spatial traces produced during the walk.</p>
+        <h1>Thank you for walking.</h1>
+        <p>These are the traces our walk has left. Share them, keep them, or let them go.</p>
 
-        <section class="metrics-grid">
-          <div class="metric-card">
-            <span class="metric-label">Total duration</span>
-            <span class="metric-value">${state.elapsedTime}</span>
-          </div>
+        <div class="trace-stats">
+          <div><strong>${state.elapsedTime}</strong><span>duration</span></div>
+          <div><strong>${state.detectedSteps} / ${state.theoreticalSteps}</strong><span>steps / beeps</span></div>
+          <div><strong>${state.gpsPoints}</strong><span>GPS points</span></div>
+        </div>
 
-          <div class="metric-card">
-            <span class="metric-label">Total theoretical steps</span>
-            <span class="metric-value">${state.theoreticalSteps}</span>
-          </div>
+        ${
+          gpsTrack.length > 0
+            ? '<div id="results-map" class="leaflet-map fill-map"></div>'
+            : '<div class="fill-map empty-map">No GPS trace for this walk</div>'
+        }
 
-          <div class="metric-card">
-            <span class="metric-label">Total detected steps</span>
-            <span class="metric-value">${state.detectedSteps}</span>
-          </div>
-
-          <div class="metric-card">
-            <span class="metric-label">GPS points</span>
-            <span class="metric-value">${state.gpsPoints}</span>
-          </div>
-
-          <div class="metric-card full-width">
-            <span class="metric-label">Final distance</span>
-            <span class="metric-value">${state.distanceMeters.toFixed(2)} m</span>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="eyebrow">Spatial trace</div>
-          <div id="results-map" class="leaflet-map"></div>
-          <div class="map-meta">
-            <p><strong>Track points:</strong> ${gpsTrack.length}</p>
-            <p><strong>Start:</strong> ${firstGps ? `${formatCoordinate(firstGps.lat)}, ${formatCoordinate(firstGps.lng)}` : 'n/a'}</p>
-            <p><strong>End:</strong> ${lastGps ? `${formatCoordinate(lastGps.lat)}, ${formatCoordinate(lastGps.lng)}` : 'n/a'}</p>
-            <p><strong>GPX export:</strong> compatible with GPS tracking software.</p>
-          </div>
-        </section>
+        <p class="centered muted-text">Send to <button id="copy-email" class="link-button" type="button">${RECIPIENT_EMAIL}</button></p>
       </div>
 
       <footer class="footer-actions stacked-actions">
-        <button id="download-map-jpeg-button" class="secondary-button" type="button">Download map JPEG</button>
-        <button id="download-gpx-button" class="secondary-button" type="button" ${gpsTrack.length === 0 ? 'disabled' : ''}>Download GPX</button>
-        <button id="to-close-button" class="primary-button" type="button">Continue</button>
-      </footer>
-    </section>
-  `
-}
-
-function renderClosePage() {
-  return `
-    <section class="screen">
-      <header class="topbar">
-        <button id="back-to-results" class="ghost-button" type="button">Back</button>
-        <div class="project-tag">PAGE 6 / CLOSE</div>
-      </header>
-
-      <div class="content">
-        <h1>Session complete</h1>
-        <p>You may now choose what to do with the traces produced during the walk.</p>
-
-        <section class="panel action-list">
-          <button id="send-data-button" class="secondary-button" type="button">Send data</button>
-          <button id="download-data-button" class="secondary-button" type="button">Download data</button>
-          <button id="delete-data-button" class="secondary-button danger-button" type="button">Delete session data</button>
-        </section>
-
-        <section class="panel">
-          <div class="eyebrow">Recipient</div>
-          <p>${RECIPIENT_EMAIL}</p>
-          <p>Send data tries to share real files: CSV, GPX and map JPEG.</p>
-        </section>
-      </div>
-
-      <footer class="footer-actions">
-        <button id="finish-button" class="primary-button" type="button">Finish</button>
+        <button id="share-button" class="primary-button" data-needs-files type="button" disabled>Preparing files…</button>
+        <div class="button-row">
+          <button id="download-button" class="secondary-button" data-needs-files type="button" disabled>Download</button>
+          <button id="finish-button" class="secondary-button" type="button">Delete</button>
+        </div>
       </footer>
     </section>
   `
@@ -1341,18 +1658,20 @@ function renderClosePage() {
 
 function getMarkup() {
   switch (state.page) {
+    case 'cover':
+      return renderCoverPage()
     case 'intro':
       return renderIntroPage()
     case 'setup':
       return renderSetupPage()
     case 'calibration':
       return renderCalibrationPage()
+    case 'score':
+      return renderScorePage()
     case 'performance':
       return renderPerformancePage()
     case 'results':
       return renderResultsPage()
-    case 'close':
-      return renderClosePage()
   }
 }
 
@@ -1360,9 +1679,8 @@ function renderApp() {
   const app = document.querySelector<HTMLDivElement>('#app')
   if (!app) return
 
-  if (state.page !== 'results') {
-    destroyResultsMap()
-  }
+  destroyResultsMap()
+  updateVoice()
 
   app.innerHTML = `
     <main class="app-shell">
@@ -1372,151 +1690,132 @@ function renderApp() {
 
   bindEvents()
 
+  if (state.page === 'setup') updateSetupValues()
+
   if (state.page === 'results') {
     window.requestAnimationFrame(() => {
       initOrUpdateResultsMap()
+      void prepareFiles()
     })
   }
 }
 
+function onClick(selector: string, handler: (button: HTMLButtonElement) => void) {
+  const button = document.querySelector<HTMLButtonElement>(selector)
+  button?.addEventListener('click', () => handler(button))
+}
+
+function goTo(page: Page) {
+  state.page = page
+  renderApp()
+}
+
+function openDialog(selector: string) {
+  document.querySelector<HTMLDialogElement>(selector)?.showModal()
+}
+
 function bindEvents() {
+  document.querySelectorAll<HTMLButtonElement>('[data-close-dialog]').forEach((button) => {
+    button.addEventListener('click', () => button.closest('dialog')?.close())
+  })
+
+  onClick('#begin-button', () => {
+    goTo('intro')
+    preloadVoice()
+  })
+  onClick('#voice-button', (button) => {
+    voiceMuted = !voiceMuted
+    button.textContent = voiceMuted ? 'Voice off' : 'Voice on'
+    button.setAttribute('aria-pressed', String(!voiceMuted))
+    playVoice()
+  })
+
+  // Welcome
   document.querySelector<HTMLInputElement>('#consent-checkbox')?.addEventListener('change', (event) => {
-    const target = event.currentTarget as HTMLInputElement
-    state.consentAccepted = target.checked
+    state.consentAccepted = (event.currentTarget as HTMLInputElement).checked
+    const start = document.querySelector<HTMLButtonElement>('#start-button')
+    if (start) start.disabled = !state.consentAccepted
+  })
+  onClick('#open-consent', () => openDialog('#consent-dialog'))
+  onClick('#start-button', () => goTo('setup'))
+  onClick('#recover-button', () => recoverDraft())
+  onClick('#discard-button', () => {
+    if (!window.confirm('Delete the saved walk from this device?')) return
+    clearDraft()
+    renderApp()
   })
 
-  document.querySelector<HTMLButtonElement>('#start-button')?.addEventListener('click', () => {
-    if (!state.consentAccepted) {
-      alert('Please accept the data processing consent before continuing.')
-      return
+  // Step
+  onClick('#back-to-intro', () => goTo('intro'))
+  document.querySelector<HTMLInputElement>('#height-input')?.addEventListener('input', (event) => {
+    state.heightCm = (event.currentTarget as HTMLInputElement).value
+    const height = Number(state.heightCm)
+    if (height >= MIN_HEIGHT_CM && height <= MAX_HEIGHT_CM) {
+      setStepLength(Math.round(height * STEP_TO_HEIGHT_RATIO), 'height')
+    } else {
+      clearStepLength()
     }
-    state.page = 'setup'
-    renderApp()
+    updateSetupValues()
   })
-
-  document.querySelector<HTMLButtonElement>('#back-to-intro')?.addEventListener('click', () => {
-    state.page = 'intro'
-    renderApp()
+  const adjustStep = (change: number) => {
+    setStepLength(Math.min(150, Math.max(10, Number(state.stepLengthCm) + change)), 'adjusted')
+    updateSetupValues()
+  }
+  onClick('#step-minus', () => adjustStep(-1))
+  onClick('#step-plus', () => adjustStep(1))
+  onClick('#open-options', () => openDialog('#options-dialog'))
+  document.querySelector<HTMLInputElement>('#alternative-input')?.addEventListener('input', (event) => {
+    state.alternativeMovementParameters = (event.currentTarget as HTMLInputElement).value
   })
-
-  document.querySelector<HTMLButtonElement>('#calculate-button')?.addEventListener('click', () => {
-    const stepInput = document.querySelector<HTMLInputElement>('#step-length-input')
-    const footInput = document.querySelector<HTMLInputElement>('#foot-length-input')
-    const altInput = document.querySelector<HTMLTextAreaElement>('#alternative-input')
-
-    state.stepLengthCm = stepInput?.value ?? ''
-    state.footLengthCm = footInput?.value ?? ''
-    state.alternativeMovementParameters = altInput?.value ?? ''
-
-    const numericStep = Number(state.stepLengthCm)
-
-    if (!state.stepLengthCm || Number.isNaN(numericStep) || numericStep <= 0) {
-      alert('Please enter a valid step length in centimeters.')
-      return
-    }
-
-    const stepLengthM = numericStep / 100
-    state.calculatedIntervalSec = stepLengthM / SCANNER_SPEED_M_PER_SECOND
-    state.calculatedIntervalMs = state.calculatedIntervalSec * 1000
-
-    renderApp()
+  document.querySelector<HTMLInputElement>('#foot-length-input')?.addEventListener('input', (event) => {
+    state.footLengthCm = (event.currentTarget as HTMLInputElement).value
   })
+  onClick('#to-calibration-button', () => goTo('calibration'))
 
-  document.querySelector<HTMLButtonElement>('#to-calibration-button')?.addEventListener('click', () => {
-    if (state.calculatedIntervalSec === null) return
-    state.page = 'calibration'
-    renderApp()
-  })
-
-  document.querySelector<HTMLButtonElement>('#back-to-setup')?.addEventListener('click', () => {
-    if (!confirmLeaveDuringSession()) return
-    state.page = 'setup'
-    renderApp()
-  })
-
+  // Calibration
+  onClick('#back-to-setup', () => goTo('setup'))
+  onClick('#activate-button', () => void activateSensors())
+  onClick('#open-advanced', () => openDialog('#advanced-dialog'))
   document.querySelector<HTMLInputElement>('#sensitivity-slider')?.addEventListener('input', (event) => {
-    const target = event.currentTarget as HTMLInputElement
-    applySensitivity(Number(target.value))
-    renderApp()
+    applySensitivity(Number((event.currentTarget as HTMLInputElement).value))
+    updateCalibrationMetricsOnly()
+  })
+  onClick('#to-score-button', () => goTo('score'))
+
+  // Score and performance
+  onClick('#back-to-calibration', () => goTo('calibration'))
+  onClick('#start-performance-button', () => void startSession())
+  onClick('#cancel-countdown-button', () => cancelCountdown())
+  onClick('#end-session-button', (button) => {
+    // Two taps, so that a brush of the hand or a pocket does not end the walk.
+    if (endArmedTimer !== null) {
+      window.clearTimeout(endArmedTimer)
+      endArmedTimer = null
+      stopSession()
+      return
+    }
+    button.textContent = 'Tap again to end'
+    endArmedTimer = window.setTimeout(() => {
+      endArmedTimer = null
+      button.textContent = 'End session'
+    }, 3000)
   })
 
-  document.querySelector<HTMLButtonElement>('#enable-motion-button')?.addEventListener('click', async () => {
-    await enableMotion()
-  })
-
-  document.querySelector<HTMLButtonElement>('#enable-gps-button')?.addEventListener('click', () => {
-    enableGps()
-  })
-
-  document.querySelector<HTMLButtonElement>('#start-calibration-button')?.addEventListener('click', () => {
-    startCalibration()
-  })
-
-  document.querySelector<HTMLButtonElement>('#reset-calibration-button')?.addEventListener('click', () => {
-    resetCalibration()
-  })
-
-  document.querySelector<HTMLButtonElement>('#to-performance-button')?.addEventListener('click', () => {
-    if (!state.motionEnabled || state.calculatedIntervalSec === null) return
-    state.page = 'performance'
-    renderApp()
-  })
-
-  document.querySelector<HTMLButtonElement>('#back-to-calibration')?.addEventListener('click', () => {
-    if (!confirmLeaveDuringSession()) return
-    state.page = 'calibration'
-    renderApp()
-  })
-
-  document.querySelector<HTMLButtonElement>('#start-performance-button')?.addEventListener('click', async () => {
-    await startSession()
-  })
-
-  document.querySelector<HTMLButtonElement>('#end-session-button')?.addEventListener('click', () => {
-    stopSession()
-  })
-
-  document.querySelector<HTMLButtonElement>('#back-to-performance')?.addEventListener('click', () => {
-    state.page = 'performance'
-    renderApp()
-  })
-
-  document.querySelector<HTMLButtonElement>('#download-map-jpeg-button')?.addEventListener('click', async () => {
-    const jpegFile = await buildMapJpegFile()
-    downloadFile(jpegFile)
-  })
-
-  document.querySelector<HTMLButtonElement>('#download-gpx-button')?.addEventListener('click', () => {
-    if (gpsTrack.length === 0) return
-    downloadFile(buildGpxFile())
-  })
-
-  document.querySelector<HTMLButtonElement>('#to-close-button')?.addEventListener('click', () => {
-    state.page = 'close'
-    renderApp()
-  })
-
-  document.querySelector<HTMLButtonElement>('#back-to-results')?.addEventListener('click', () => {
-    state.page = 'results'
-    renderApp()
-  })
-
-  document.querySelector<HTMLButtonElement>('#send-data-button')?.addEventListener('click', async () => {
-    await sendSessionData()
-  })
-
-  document.querySelector<HTMLButtonElement>('#download-data-button')?.addEventListener('click', async () => {
-    await downloadAllSessionFiles()
-  })
-
-  document.querySelector<HTMLButtonElement>('#delete-data-button')?.addEventListener('click', () => {
-    deleteSessionData()
-  })
-
-  document.querySelector<HTMLButtonElement>('#finish-button')?.addEventListener('click', () => {
-    resetAllState()
-    renderApp()
+  // Traces
+  onClick('#share-button', () => void sharePreparedFiles())
+  onClick('#download-button', () => void downloadPreparedFiles())
+  onClick('#finish-button', () => finishAndDelete())
+  onClick('#copy-email', async (button) => {
+    try {
+      await navigator.clipboard.writeText(RECIPIENT_EMAIL)
+      button.textContent = 'Address copied'
+      window.setTimeout(() => (button.textContent = RECIPIENT_EMAIL), 1800)
+    } catch {
+      window.prompt('Copy this address', RECIPIENT_EMAIL)
+    }
   })
 }
+
+document.addEventListener('visibilitychange', handleVisibilityChange)
 
 renderApp()
