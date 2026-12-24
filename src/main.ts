@@ -1,19 +1,18 @@
+import { StepDetector, FILTER_DELAY_MS } from './stepDetector'
 import './style.css'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { toJpeg } from 'html-to-image'
 
-type Page = 'cover' | 'intro' | 'name' | 'setup' | 'moving' | 'calibration' | 'score' | 'performance' | 'results' | 'end'
+type Page = 'cover' | 'intro' | 'name' | 'setup' | 'moving' | 'calibration' | 'score' | 'performance' | 'results' | 'notes' | 'end'
 
-const APP_VERSION = '3.2.1'
+const APP_VERSION = '3.3.1'
 const PROJECT_TITLE = 'EMBODIED X00DPI 3.0'
 const RECIPIENT_EMAIL = 'mail.francescopi@gmail.com'
 
 // Address of the Google Apps Script that emails the files. While empty, only sharing is offered.
 const SEND_URL: string = ''
 const DEFAULT_SENSITIVITY = 2
-// Calibration is done at ordinary pace: steps follow each other faster than during the walk.
-const CALIBRATION_REFRACTORY_MS = 450
 
 // 70 A4 copies per minute, fed short side first: 70 x 210 mm = 245 mm/s = 882 m/h.
 const SCANNER_SPEED_M_PER_HOUR = 882
@@ -84,6 +83,7 @@ type AppState = {
   page: Page
   consentAccepted: boolean
   nickname: string
+  notes: string
   heightCm: string
   stepLengthCm: string
   movementMode: MovementMode
@@ -103,7 +103,6 @@ type AppState = {
 
   sensitivity: number
   peakThreshold: number
-  refractoryMs: number
   motionSource: string
   motionSignal: number
   calibrationDetectedSteps: number
@@ -121,6 +120,7 @@ const state: AppState = {
   page: 'cover',
   consentAccepted: false,
   nickname: '',
+  notes: '',
   heightCm: '',
   stepLengthCm: '',
   movementMode: 'walk',
@@ -140,7 +140,6 @@ const state: AppState = {
 
   sensitivity: DEFAULT_SENSITIVITY,
   peakThreshold: 0.98,
-  refractoryMs: 783,
   motionSource: 'none',
   motionSignal: 0,
   calibrationDetectedSteps: 0,
@@ -168,10 +167,10 @@ let currentClip = ''
 let gpsWatchId: number | null = null
 let latestGps: GpsPoint | null = null
 
-let lastDetectedStepTime = 0
-let previousSignal = 0
-let smoothedSignal = 0
-let gravityBaseline = 9.81
+const stepDetector = new StepDetector()
+type Reading = ReturnType<typeof readVector>
+const MOTION_TEST_SAMPLES = 3600
+const motionTest: [number, Reading, Reading, number, number | null][] = []
 let theoreticalStepIndex = 0
 
 let resultsMap: L.Map | null = null
@@ -216,6 +215,7 @@ function getClipForScreen(): string {
       // Silent: during the walk nothing may cover the beep.
       return ''
     case 'results':
+    case 'notes':
       return VOICE_CLIPS.traces
   }
 }
@@ -276,21 +276,15 @@ function safeIsoFilenamePart() {
   return new Date().toISOString().replaceAll(':', '-')
 }
 
-function mapSensitivity(value: number) {
-  const threshold = 1.8 - ((value - 1) / 9) * 1.45
-  const refractory = Math.round(1150 - ((value - 1) / 9) * 650)
-  return { threshold, refractory }
+// Smallest vertical movement, in m/s2, that can be a step: 0.6 at level 1, 0.12 at level 10.
+function getThreshold(level: number) {
+  return 0.6 * Math.pow(0.2, (level - 1) / 9)
 }
 
 function applySensitivity(value: number) {
   state.sensitivity = value
-  const mapped = mapSensitivity(value)
-  state.peakThreshold = mapped.threshold
-  // The refractory window must stay well below the walker's own interval, or real steps are discarded.
-  state.refractoryMs =
-    state.calculatedIntervalMs !== null
-      ? Math.min(mapped.refractory, Math.round(state.calculatedIntervalMs * 0.6))
-      : mapped.refractory
+  state.peakThreshold = getThreshold(value)
+  stepDetector.threshold = state.peakThreshold
 }
 
 applySensitivity(state.sensitivity)
@@ -313,20 +307,20 @@ function getElapsedTimeMs() {
 }
 
 function resetSignalState() {
-  lastDetectedStepTime = 0
-  previousSignal = 0
-  smoothedSignal = 0
-  gravityBaseline = 9.81
+  stepDetector.reset()
   state.motionSignal = 0
   state.motionSource = 'none'
 }
 
 function resetCalibrationData() {
   state.calibrationDetectedSteps = 0
+  motionTest.length = 0
   resetSignalState()
+  stepDetector.setExpectedInterval(null)
 }
 
 function resetSessionData() {
+  state.notes = ''
   startTime = null
   stopTime = null
   theoreticalStepIndex = 0
@@ -549,31 +543,8 @@ function playBeep(delayMs: number) {
   pendingOscillators = [oscillator1, oscillator2]
 }
 
-function getMotionValue(event: DeviceMotionEvent) {
-  const acc = event.acceleration
-
-  if (acc && acc.x != null && acc.y != null && acc.z != null) {
-    state.motionSource = 'acceleration'
-    const x = acc.x ?? 0
-    const y = acc.y ?? 0
-    const z = acc.z ?? 0
-    return Math.sqrt(x * x + y * y + z * z)
-  }
-
-  const accG = event.accelerationIncludingGravity
-  if (accG && accG.x != null && accG.y != null && accG.z != null) {
-    state.motionSource = 'accelerationIncludingGravity'
-    const x = accG.x ?? 0
-    const y = accG.y ?? 0
-    const z = accG.z ?? 0
-    const magnitude = Math.sqrt(x * x + y * y + z * z)
-
-    gravityBaseline = 0.03 * magnitude + (1 - 0.03) * gravityBaseline
-    return Math.abs(magnitude - gravityBaseline)
-  }
-
-  state.motionSource = 'none'
-  return null
+function readVector(value: DeviceMotionEventAcceleration | null) {
+  return value && value.x != null && value.y != null && value.z != null ? { x: value.x, y: value.y, z: value.z } : null
 }
 
 function updatePerformanceMetricsOnly() {
@@ -604,7 +575,6 @@ function updateCalibrationMetricsOnly() {
     'motion-signal': state.motionSignal.toFixed(3),
     sensitivity: String(state.sensitivity),
     threshold: state.peakThreshold.toFixed(2),
-    refractory: `${state.refractoryMs} ms`,
   }
   for (const [name, value] of Object.entries(values)) {
     const element = document.querySelector<HTMLElement>(`[data-metric="${name}"]`)
@@ -654,31 +624,48 @@ function registerDetectedStep(now: number) {
 }
 
 function handleMotionEvent(event: DeviceMotionEvent) {
-  const rawValue = getMotionValue(event)
-  if (rawValue == null) return
-
-  smoothedSignal = 0.35 * rawValue + (1 - 0.35) * smoothedSignal
-  state.motionSignal = smoothedSignal
+  const linear = readVector(event.acceleration)
+  const withGravity = readVector(event.accelerationIncludingGravity)
+  if (!linear && !withGravity) return
 
   const now = Date.now()
-  const refractoryMs = state.sessionRunning
-    ? state.refractoryMs
-    : Math.min(state.refractoryMs, CALIBRATION_REFRACTORY_MS)
-  const enoughTimePassed = now - lastDetectedStepTime > refractoryMs
-  const crossedUp = previousSignal <= state.peakThreshold && state.motionSignal > state.peakThreshold
+  state.motionSource = linear ? 'acceleration' : 'accelerationIncludingGravity'
+  // Same rule in calibration and during the walk: what is tested is what will be recorded.
+  const { signal, stepTimeMs } = stepDetector.update(now, linear, withGravity)
+  state.motionSignal = signal
 
-  if (state.calibrationRunning && crossedUp && enoughTimePassed) {
-    lastDetectedStepTime = now
-    state.calibrationDetectedSteps += 1
+  if (state.calibrationRunning) {
+    if (stepTimeMs !== null) state.calibrationDetectedSteps += 1
+    motionTest.push([now, linear, withGravity, signal, stepTimeMs])
+    if (motionTest.length > MOTION_TEST_SAMPLES) motionTest.shift()
   }
 
-  if (state.sessionRunning && crossedUp && enoughTimePassed) {
-    lastDetectedStepTime = now
-    registerDetectedStep(now)
-  }
-
-  previousSignal = state.motionSignal
+  if (state.sessionRunning && stepTimeMs !== null) registerDetectedStep(stepTimeMs)
   if (state.page === 'calibration') updateCalibrationMetricsOnly()
+}
+
+// The last minute of raw movement, saved only on request, to tune step detection on real walks.
+function buildMotionTestFile() {
+  const n = (value: number | undefined) => (value === undefined ? '' : value.toFixed(4))
+  const rows = motionTest.map(([time, a, g, signal, step]) =>
+    [time, n(a?.x), n(a?.y), n(a?.z), n(g?.x), n(g?.y), n(g?.z), n(signal), step === null ? '' : 1].join(','),
+  )
+  const head = `sensitivity,${state.sensitivity},counted,${state.calibrationDetectedSteps},version,${APP_VERSION}`
+  return new File([[head, 'timeMs,ax,ay,az,gx,gy,gz,signal,step', ...rows].join('\n')], `${getFilePrefix()}-motion-test-${safeIsoFilenamePart()}.csv`, { type: 'text/csv' })
+}
+
+async function saveMotionTest() {
+  const file = buildMotionTestFile()
+  const shareNavigator = navigator as ShareNavigator
+  if (shareNavigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] })
+      return
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+    }
+  }
+  downloadFile(file)
 }
 
 async function enableMotion() {
@@ -950,6 +937,7 @@ function cancelCountdown() {
 
 function beginWalk() {
   resetSignalState()
+  stepDetector.setExpectedInterval(state.calculatedIntervalMs)
   state.sessionRunning = true
   updateVoice()
 
@@ -1010,7 +998,8 @@ function buildCsvRows() {
   rows.push(['summary', 'calculatedIntervalMs', ms(state.calculatedIntervalMs ?? 0)])
   rows.push(['summary', 'sensitivity', state.sensitivity])
   rows.push(['summary', 'peakThreshold', state.peakThreshold.toFixed(2)])
-  rows.push(['summary', 'refractoryMs', state.refractoryMs])
+  rows.push(['summary', 'stepDetector', 'vertical-1'])
+  rows.push(['summary', 'filterDelayCompensationMs', FILTER_DELAY_MS])
   rows.push(['summary', 'elapsedTimeMs', ms(getElapsedTimeMs())])
   rows.push(['summary', 'theoreticalSteps', state.theoreticalSteps])
   rows.push(['summary', 'detectedSteps', state.detectedSteps])
@@ -1257,9 +1246,26 @@ function waitForMapTiles() {
 
 // Files are built while the walker looks at the map: phones only open the share sheet
 // if it is called immediately after the tap.
+function buildNotesFiles() {
+  const notes = state.notes.trim()
+  return notes
+    ? [new File([notes], `${getFilePrefix()}-notes-${safeIsoFilenamePart()}.txt`, { type: 'text/plain' })]
+    : []
+}
+
+function saveNotes(text: string) {
+  state.notes = text
+  if (preparedFiles.length > 0) {
+    preparedFiles = [...preparedFiles.filter((file) => !file.name.includes('-notes-')), ...buildNotesFiles()]
+    filesSaved = false
+  }
+  saveDraft()
+  goTo('results')
+}
+
 async function prepareFiles() {
   if (preparedFiles.length === 0) {
-    const files = [buildCsvFile()]
+    const files = [buildCsvFile(), ...buildNotesFiles()]
     if (gpsTrack.length > 0) {
       files.push(buildGpxFile())
       await waitForMapTiles()
@@ -1315,7 +1321,7 @@ async function sharePreparedFiles() {
 
   if (files) {
     try {
-      await navigator.share({ title: getEmailSubject(), text: `${getEmailSubject()}\nSend to: ${RECIPIENT_EMAIL}`, files })
+      await navigator.share({ title: getEmailSubject(), text: [getEmailSubject(), state.notes.trim(), `Send to: ${RECIPIENT_EMAIL}`].filter(Boolean).join('\n\n'), files })
       filesSaved = true
       return
     } catch (error) {
@@ -1574,15 +1580,16 @@ function renderIntroPage() {
           </div>
         </section>`
     : `
-        <p>You are about to join the pace of a scanning machine: ${SCANNER_SPEED_M_PER_HOUR} metres per hour, much slower than your usual walk.</p>
-        <p>This score will guide you, step by step, to attune your body to this rhythm. Take your time.</p>
-        <p>Read the data information, and if you agree, tick the box. Then we can start.</p>`
+        <p>You are about to adopt the pace of a scanning machine: ${SCANNER_SPEED_M_PER_HOUR} metres per hour, much slower than your usual walking pace. This score will guide you, step by step, in attuning your body to this rhythm.</p>
+        <p>Take your time. You are invited to perform the score as part of an everyday errand. Choose a destination you would ordinarily walk to: the nearest bus stop, the library, a grocery shop, the post office, your workplace, or simply your car parked a block away.</p>
+        <p>There is no need to invent a journey. Let the score interfere with one you would otherwise undertake.</p>
+        <p>Please read the information on data collection and, if you agree, tick the consent box. Then we can begin.</p>`
 
   return `
     <section class="screen">
       ${renderTopbar(PROJECT_TITLE)}
 
-      <div class="content">
+      <div class="content intro-content">
         <h1>Welcome!</h1>
         ${recovery}
       </div>
@@ -1590,16 +1597,16 @@ function renderIntroPage() {
       <footer class="footer-actions stacked-actions">
         <label class="checkbox-row">
           <input id="consent-checkbox" type="checkbox" ${state.consentAccepted ? 'checked' : ''} />
-          <span>I have read the <button id="open-consent" class="link-button" type="button">data information</button> and agree to proceed.</span>
+          <span>I have read the information on <button id="open-consent" class="link-button" type="button">data collection</button> and I agree.</span>
         </label>
         <button id="start-button" class="primary-button" type="button" ${state.consentAccepted ? '' : 'disabled'}>Let’s start</button>
       </footer>
 
       <dialog id="consent-dialog" class="sheet">
         <h2>Data processing consent</h2>
-        <p>During the walk, this interface may collect step timing data, motion sensor data, and GPS location data. Your height is used to estimate your step and is included in the session file. A nickname is optional: you can stay anonymous.</p>
+        <p>During the walk, this interface may collect step timing data, motion sensor data, and GPS location data. Your height is used to estimate your step and is included in the session file. A nickname is optional: you can stay anonymous. A GPS route can still suggest where someone lives or works: you can refuse access to location and walk without it.</p>
         <p>A copy of the walk is kept on this device only, until you delete it or start a new walk.</p>
-        <p>If you choose to submit the session data at the end, these data may be stored, processed, and used for artistic research, documentation, and dissemination purposes.</p>
+        <p>If you choose to submit the session data at the end, these data, and any lines you write, may be stored, processed, and used for artistic research, documentation, and dissemination purposes.</p>
         <p>Data are collected by Francesco Pizzocchero. To have yours deleted, write to ${RECIPIENT_EMAIL}.</p>
         <button class="primary-button" data-close-dialog type="button">Close</button>
       </dialog>
@@ -1614,7 +1621,7 @@ function renderNamePage() {
 
       <div class="content">
         <h1>How shall I call you?</h1>
-        <p>You can choose a nickname or, if you prefer, you can stay anonymous.</p>
+        <p>Now, if you like, you can choose a nickname or, if you prefer, you can stay anonymous.</p>
         <label class="field">
           <span>Nickname</span>
           <input id="nickname-input" type="text" maxlength="30" autocomplete="off" autocapitalize="words" value="${escapeHtml(state.nickname)}" />
@@ -1652,15 +1659,16 @@ function renderSetupPage() {
             <button id="step-minus" class="round-button" data-needs-step type="button" aria-label="Shorter">−</button>
             <div class="stepper-value">
               <span class="metric-label">${escapeHtml(getMovementLabel())}</span>
-              <strong id="step-value">–</strong>
+              <strong><span id="step-value">–</span> / <span id="interval-value">–</span></strong>
             </div>
             <button id="step-plus" class="round-button" data-needs-step type="button" aria-label="Longer">+</button>
           </div>
-          <p class="centered">Your rhythm: one beep every <strong id="interval-value">–</strong></p>
         </section>
 
+        <p>Now look at the number. This is your rhythm.</p>
+
         <p class="big-rule">Every time you hear a beep, take one step.</p>
-        <p class="centered">This is how you keep the scanning pace.</p>
+        <p>One beep, one step: this is how you keep the scanning pace. When it feels right, continue.</p>
 
         <button id="open-options" class="link-button" type="button">Other ways of moving</button>
       </div>
@@ -1749,10 +1757,10 @@ function renderCalibrationPage() {
         <div class="mini-info">
           Sensitivity: <strong data-metric="sensitivity">${state.sensitivity}</strong><br>
           Threshold: <strong data-metric="threshold">${state.peakThreshold.toFixed(2)}</strong><br>
-          Refractory window: <strong data-metric="refractory">${state.refractoryMs} ms</strong><br>
           Motion signal: <strong data-metric="motion-signal">${state.motionSignal.toFixed(3)}</strong><br>
           Motion source: <strong data-metric="motion-source">${state.motionSource}</strong>
         </div>
+        <button id="save-motion-test" class="link-button" type="button">Save this test</button>
         <button class="primary-button" data-close-dialog type="button">Done</button>
       </dialog>
     </section>
@@ -1770,7 +1778,7 @@ function renderScorePage() {
         <p>Once we have started, keep walking, whatever happens.</p>
         <p>Notice how your perceptions begin to shift, or how they don’t.</p>
         <p>When you have had enough, just stop.</p>
-        <p>When you are ready, touch start.</p>
+        <p>When you are ready, touch start. And remember: enjoy the experience as it takes shape.</p>
         <p class="muted-text">Take care of yourself: stay clear of traffic, stairs, escalators and platform edges.</p>
       </div>
 
@@ -1836,9 +1844,10 @@ function renderResultsPage() {
     <section class="screen">
       ${renderTopbar('5 / Traces')}
 
-      <div class="content">
-        <h1>Thank you for your performative walking.</h1>
-        <p>These are the traces your walk has left. Share them, keep them, or let them go.</p>
+      <div class="content traces-content">
+        <h1>Thank you for taking part in the EMBODIED X00DPI performance.</h1>
+        <p>These are the traces your walk has left behind. Share them, keep them, or let them go.</p>
+        <p>And, if you feel like it, please share a few lines about your thoughts, feelings, or impressions of the experience.</p>
 
         <div class="trace-stats">
           <div><strong>${state.elapsedTime}</strong><span>duration</span></div>
@@ -1852,21 +1861,40 @@ function renderResultsPage() {
             : '<div class="fill-map empty-map">No GPS trace for this walk</div>'
         }
 
-        ${SEND_URL ? '' : `<p class="centered muted-text">Share by Mail and paste: <button id="copy-email" class="link-button" type="button">${RECIPIENT_EMAIL}</button></p>`}
+        ${SEND_URL ? '' : `<p class="centered muted-text">Mail to: <button id="copy-email" class="link-button" type="button">${RECIPIENT_EMAIL}</button></p>`}
       </div>
 
       <footer class="footer-actions stacked-actions">
+        <div class="button-row two-buttons">
         ${
           SEND_URL
             ? '<button id="send-button" class="primary-button" data-needs-files type="button" disabled>Preparing files…</button>'
             : '<button id="share-button" class="primary-button" data-needs-files type="button" disabled>Preparing files…</button>'
         }
+        <button id="write-button" class="secondary-button" type="button">${state.notes.trim() ? 'Edit your lines' : 'Write a few lines'}</button>
+        </div>
         <div class="button-row three-buttons">
           ${SEND_URL ? '<button id="share-button" class="secondary-button" data-needs-files type="button" disabled>Share</button>' : ''}
           <button id="download-button" class="secondary-button" data-needs-files type="button" disabled>${SEND_URL ? 'Save' : 'Download'}</button>
           <button id="finish-button" class="secondary-button" type="button">Delete</button>
           <button id="close-button" class="secondary-button" type="button">Close</button>
         </div>
+      </footer>
+    </section>
+  `
+}
+
+function renderNotesPage() {
+  return `
+    <section class="screen">
+      ${renderTopbar('Your lines', 'back-to-results')}
+      <div class="content">
+        <h1>A few lines</h1>
+        <p>Your thoughts, feelings, or impressions of the experience.</p>
+        <textarea id="notes-input" class="notes-input" maxlength="2000" aria-label="Your lines">${escapeHtml(state.notes)}</textarea>
+      </div>
+      <footer class="footer-actions">
+        <button id="save-notes" class="primary-button" type="button">Add to my traces</button>
       </footer>
     </section>
   `
@@ -1909,6 +1937,8 @@ function getMarkup() {
       return renderPerformancePage()
     case 'results':
       return renderResultsPage()
+    case 'notes':
+      return renderNotesPage()
     case 'end':
       return renderEndPage()
   }
@@ -2033,6 +2063,7 @@ function bindEvents() {
     applySensitivity(Number((event.currentTarget as HTMLInputElement).value))
     updateCalibrationMetricsOnly()
   })
+  onClick('#save-motion-test', () => void saveMotionTest())
   onClick('#to-score-button', () => goTo('score'))
 
   // Score and performance
@@ -2059,6 +2090,10 @@ function bindEvents() {
   onClick('#send-button', (button) => void sendPreparedFiles(button))
   onClick('#download-button', () => void downloadPreparedFiles())
   onClick('#finish-button', () => finishAndDelete())
+  onClick('#write-button', () => goTo('notes'))
+  const notesInput = () => document.querySelector<HTMLTextAreaElement>('#notes-input')?.value ?? ''
+  onClick('#back-to-results', () => saveNotes(notesInput()))
+  onClick('#save-notes', () => saveNotes(notesInput()))
   onClick('#close-button', () => goTo('end'))
   onClick('#back-to-traces', () => goTo('results'))
   onClick('#new-walk-button', () => {
